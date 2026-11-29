@@ -85,10 +85,11 @@ original — these rules replace the readback discipline there. C1–C5 still ap
   those exist for verbatim replay); `material {name, library?}` at graph level; a GRID as a
   pattern OF a pattern (a `linear_pattern` seeding on an earlier `linear_pattern` — the tool
   has no second direction).
-- **Know what is NOT expressible** (state it, don't improvise a lookalike): sweep/revolve/loft
-  are BOSS-only; no shell/draft/dome/wrap/hole-wizard/thread; `linear_pattern` is
-  single-direction (+`flip`); mirror planes are canonical datums only. If the intent needs one
-  of these, report the gap (C5).
+- **Know what is NOT expressible** (state it, don't improvise a lookalike): dome/wrap/3D-sketch;
+  `revolve`/`sweep`/`loft` support both `boss` and `cut`; `hole_wizard`, `cosmetic_thread`,
+  `shell`, `draft`, `thread`, 2D `linear_pattern` grids (`direction2`/`count2`/`spacing2`), and
+  cylindrical-face `circular_pattern` axes ARE supported. If the intent needs an unsupported
+  feature, report the gap (C5).
 - **Self-verify without an original:** before submitting, COMPUTE the expected outcome from
   intent — volume by hand (πr²·L for a swept tube, π·a·b·h for an elliptic prism,
   plate−n·holes for patterns), face/edge counts, CG shifts for asymmetric removals. After

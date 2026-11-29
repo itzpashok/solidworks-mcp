@@ -184,6 +184,19 @@ namespace SolidworksExecution.Controllers
                 case "insert_component":       return _service.InsertComponent(request);
                 case "add_mate":               return _service.AddMateTool(request);
                 case "save_body_as_part":      return _service.SaveBodyAsPart(request);
+                case "add_cosmetic_thread":    return _service.AddCosmeticThread(request);
+                case "hole_wizard":            return _service.HoleWizard(request);
+                case "screenshot":             return _service.TakeScreenshot(request);
+                case "search_materials":       return _service.SearchMaterials(request);
+                case "shell_feature":          return _service.ShellFeature(request);
+                case "draft_feature":          return _service.DraftFeature(request);
+                case "thread_feature":         return _service.ThreadFeature(request);
+                case "check_model_health":     return _service.CheckModelHealth(request);
+                case "replace_sketch_geometry": return _service.ReplaceSketchGeometry(request);
+                case "create_3d_sketch":       return _service.Create3DSketch(request);
+                case "thicken_surface":        return _service.ThickenSurface(request);
+                case "helix_curve":            return _service.HelixCurve(request);
+                case "combine_bodies":         return _service.CombineBodies(request);
                 default:                       return null;
             }
         }

@@ -103,8 +103,14 @@ def lower_sketch(node, face_index=None):
     else:
         plane = _PLANE[_datum(node)]
         ops.append(Op("create_sketch", {"plane": plane, "on_face": False}, "sketch on " + plane))
-    for prim in node.get("profile", []):
-        ops.append(_profile_op(prim))
+    prims = node.get("profile", [])
+    if len(prims) >= 8:
+        segs = [_profile_op(prim).params for prim in prims]
+        ops.append(Op("add_sketch_entities", {"segments": segs},
+                      "sketch batch: %d entities" % len(segs)))
+    else:
+        for prim in prims:
+            ops.append(_profile_op(prim))
     return ops
 
 
@@ -160,14 +166,26 @@ def _profile_op(prim):
     raise ValueError("unsupported profile kind %r (ir_schema should have rejected it)" % kind)
 
 
+def _thin_and_merge_extra(node):
+    extra = {}
+    if node.get("merge") is False:
+        extra["merge"] = False
+    if node.get("thin_thickness") is not None and float(node["thin_thickness"]) > 0:
+        extra["thin_thickness"] = float(node["thin_thickness"])
+        if node.get("thin_thickness2") is not None:
+            extra["thin_thickness2"] = float(node["thin_thickness2"])
+        if node.get("thin_type"):
+            extra["thin_type"] = str(node["thin_type"])
+    return extra
+
+
 def lower_extrude(node, up_to_face_index=None):
-    """extrude -> extrude_feature on the active sketch.
-    End condition: explicit 'end' field first (blind | through_all | up_to_surface — the latter
-    needs the resolver-produced face index), else the v0-exp back-compat forms.
-    'reversed': true (the recipe's flipped-direction flag) maps to the tool's 'reverse' param."""
+    """extrude -> extrude_feature on the active sketch (with optional merge/thin_feature)."""
     op = node["operation"]
     end = node.get("end")
-    extra = {"reverse": True} if node.get("reversed") is True else {}
+    extra = _thin_and_merge_extra(node)
+    if node.get("reversed") is True:
+        extra["reverse"] = True
     if end == "up_to_surface":
         if up_to_face_index is None:
             raise ValueError("up_to_surface lowering requires a resolved face index")
@@ -208,34 +226,43 @@ def lower_rib(node):
 
 
 def lower_sweep(node):
-    """sweep -> ONE extrude_feature(sweep). The PROFILE is the ACTIVE sketch (the immediately
-    preceding sketch node — the tool captures its name and exits it, like extrude); the PATH
-    sketch is selected BY NAME, so `path_sketch` carries the node_feature sentinel and the
-    compiler substitutes the path node's RUNTIME sketch name (recorded from create_sketch's
-    activeSketch — localization/numbering-proof, same principle as loft's profiles).
-    Boss-only: the execution surface has no sweep cut."""
-    return [Op("extrude_feature",
-               {"feature_type": "sweep", "path_sketch": node_feature(node["path"])},
-               "sweep along path node %s" % node["path"])]
+    """sweep -> ONE extrude_feature(sweep | sweep_cut)."""
+    ft = "sweep_cut" if node.get("operation") == "cut" else "sweep"
+    params = {"feature_type": ft, "path_sketch": node_feature(node["path"])}
+    params.update(_thin_and_merge_extra(node))
+    return [Op("extrude_feature", params,
+               "%s along path node %s" % (ft, node["path"]))]
 
 
 def lower_linear_pattern(node):
-    """linear_pattern -> ONE create_pattern(linear). The seed feature's RUNTIME name flows via
-    node_feature (circular_pattern's mechanism). direction is the canonical axis letter (the
-    tool selects the default plane whose normal is that axis); 'flip' (v0.7.0 tool extension)
-    patterns toward the NEGATIVE axis. Single direction by design — the tool's documented D2 is
-    unwired in C# (recorded gap); grids compose as a pattern OF a pattern."""
+    """linear_pattern -> ONE create_pattern(linear), with optional D2 grid and pattern_bodies support."""
+    pat_bodies = node.get("pattern_bodies") is True
     params = {"pattern_type": "linear",
-              "feature_name": node_feature(node["feature"]),
               "direction": node["direction"].upper(),
               "spacing": float(node["spacing"]),
               "count": int(node["count"])}
+    if pat_bodies:
+        params["pattern_bodies"] = True
+        if node.get("body_indices") is not None:
+            params["body_indices"] = json.dumps([int(i) for i in node["body_indices"]])
+        if node.get("feature"):
+            params["feature_name"] = node_feature(node["feature"])
+    else:
+        params["feature_name"] = node_feature(node["feature"])
     if node.get("flip") is True:
         params["flip"] = True
+    c2 = int(node.get("count2") or 1)
+    if c2 > 1:
+        params["count2"] = c2
+        if node.get("direction2"):
+            params["direction2"] = str(node["direction2"]).upper()
+        if node.get("spacing2") is not None:
+            params["spacing2"] = float(node["spacing2"])
+        if node.get("flip2") is True:
+            params["flip2"] = True
     return [Op("create_pattern", params,
-               "linear pattern %dx @ %g m along %s%s (seed = node %s)"
-               % (int(node["count"]), float(node["spacing"]), node["direction"].upper(),
-                  " (flipped)" if node.get("flip") is True else "", node["feature"]))]
+               "linear pattern %dx @ %g m along %s"
+               % (int(node["count"]), float(node["spacing"]), node["direction"].upper()))]
 
 
 def lower_material(material):
@@ -248,56 +275,76 @@ def lower_material(material):
 
 
 def lower_revolve(node):
-    """revolve -> extrude_feature(revolve) on the active sketch. The axis segment (normally the
-    profile's construction centerline) is passed as its exact 2D endpoints; the tool selects it
-    at the segment midpoint while the sketch is still active and treats it as the centerline.
-    Angle: IR carries RADIANS (the recipe's SI dimension, C4); the tool boundary takes DEGREES
-    (the execution layer snaps near-360° to an exact full revolve)."""
+    """revolve -> extrude_feature(revolve | revolve_cut) on the active sketch."""
     axis = node["axis"]
     angle_rad = float(node.get("angle") or (2.0 * math.pi))
-    return [Op("extrude_feature",
-               {"feature_type": "revolve",
-                "angle": round(math.degrees(angle_rad), 6),
-                "axis_x1": float(axis["x1"]), "axis_y1": float(axis["y1"]),
-                "axis_x2": float(axis["x2"]), "axis_y2": float(axis["y2"])},
-               "revolve %.6g rad about (%g,%g)-(%g,%g)"
-               % (angle_rad, axis["x1"], axis["y1"], axis["x2"], axis["y2"]))]
+    ft = "revolve_cut" if node.get("operation") == "cut" else "revolve"
+    params = {"feature_type": ft,
+              "angle": round(math.degrees(angle_rad), 6),
+              "axis_x1": float(axis["x1"]), "axis_y1": float(axis["y1"]),
+              "axis_x2": float(axis["x2"]), "axis_y2": float(axis["y2"])}
+    if node.get("reversed") is True:
+        params["reverse"] = True
+    params.update(_thin_and_merge_extra(node))
+    return [Op("extrude_feature", params,
+               "%s %.6g rad about (%g,%g)-(%g,%g)"
+               % (ft, angle_rad, axis["x1"], axis["y1"], axis["x2"], axis["y2"]))]
 
 
-def lower_circular_pattern(node):
-    """circular_pattern -> reference axis from two datum planes + create_pattern(circular).
-    Two runtime names flow through sentinels: the created AXIS (FROM_PREV_FEATURE — the
-    immediately preceding op's response) and the SEED feature (node_feature(id) — recorded when
-    that node executed). Both are localization-proof by construction."""
+def lower_circular_pattern(node, axis_face_index=None):
+    """circular_pattern -> cylindrical face axis (axis_face_index) OR datum-plane intersection axis + create_pattern(circular)."""
+    pat_bodies = node.get("pattern_bodies") is True
+    pat_params = {"pattern_type": "circular",
+                  "count": int(node["count"]),
+                  "angle": float(node["angle_deg"]),
+                  "equal_spacing": node.get("equal_spacing", True) is not False}
+    if pat_bodies:
+        pat_params["pattern_bodies"] = True
+        if node.get("body_indices") is not None:
+            pat_params["body_indices"] = json.dumps([int(i) for i in node["body_indices"]])
+        if node.get("feature"):
+            pat_params["feature_name"] = node_feature(node["feature"])
+    else:
+        pat_params["feature_name"] = node_feature(node["feature"])
+    if node.get("flip") is True:
+        pat_params["flip"] = True
+    if axis_face_index is not None:
+        pat_params["axis_face_index"] = int(axis_face_index)
+        return [Op("create_pattern", pat_params,
+                   "circular pattern %dx @ %g deg around face #%d"
+                   % (int(node["count"]), float(node["angle_deg"]), int(axis_face_index)))]
     d1, d2 = node["axis"]["datums"]
+    pat_params["axis_name"] = FROM_PREV_FEATURE
     return [
         Op("add_reference_geometry",
            {"type": "axis",
             "entity1_name": _PLANE[d1], "entity1_type": "PLANE",
             "entity2_name": _PLANE[d2], "entity2_type": "PLANE"},
            "pattern axis: %s ∩ %s" % (_PLANE[d1], _PLANE[d2])),
-        Op("create_pattern",
-           {"pattern_type": "circular",
-            "feature_name": node_feature(node["feature"]),
-            "axis_name": FROM_PREV_FEATURE,
-            "count": int(node["count"]),
-            "angle": float(node["angle_deg"]),
-            "equal_spacing": node.get("equal_spacing", True) is not False},
-           "circular pattern %dx @ %g deg (seed = node %s)"
-           % (int(node["count"]), float(node["angle_deg"]), node["feature"])),
+        Op("create_pattern", pat_params,
+           "circular pattern %dx @ %g deg"
+           % (int(node["count"]), float(node["angle_deg"]))),
     ]
 
 
-def lower_loft(node, profile_names):
-    """loft -> ONE extrude_feature(loft) over 2+ profile sketches (COVERED since v0.5.4 — grown for
-    level-2-2's Loft2 frustum). The profiles are referenced by their RUNTIME sketch names, which the
-    compiler resolves from node_features (localization/numbering-proof, same principle as
-    circular_pattern's seed) and passes here. They are serialized as a JSON-array STRING — the tool's
-    contract. The profile sketches are ordinary earlier sketch nodes; the loft selects them by name,
-    so they need not immediately precede it (grammar relaxation vs extrude/revolve/rib)."""
-    return [Op("extrude_feature",
-               {"feature_type": "loft", "profiles": json.dumps(profile_names)},
-               "loft over %d profiles %s" % (len(profile_names), profile_names))]
+def lower_loft(node, profile_names, guide_names=None):
+    """loft / surface_loft -> ONE extrude_feature(loft | loft_cut | surface_loft)."""
+    if node.get("type") == "surface_loft":
+        ft = "surface_loft"
+    else:
+        ft = "loft_cut" if node.get("operation") == "cut" else "loft"
+    params = {"feature_type": ft, "profiles": json.dumps(profile_names)}
+    if guide_names:
+        params["guide_curves"] = json.dumps(guide_names)
+    if node.get("closed") is True:
+        params["closed"] = True
+    if node.get("start_tangency") is not None:
+        params["start_tangency"] = int(node["start_tangency"])
+    if node.get("end_tangency") is not None:
+        params["end_tangency"] = int(node["end_tangency"])
+    params.update(_thin_and_merge_extra(node))
+    return [Op("extrude_feature", params,
+               "%s over %d profiles %s" % (ft, len(profile_names), profile_names))]
 
 
 def lower_sheet_metal(node):
@@ -466,10 +513,12 @@ def lower_fillet(node, edge_indices):
     """fillet -> ONE add_edge_feature over the resolver-matched edge indices.
     edge_indices is serialized as a JSON-array STRING — the tool's contract (ADR-022 idiom)."""
     idx = sorted(int(i) for i in edge_indices)
-    return [Op("add_edge_feature",
-               {"feature_type": "fillet",
-                "radius_or_distance": float(node["radius"]),
-                "edge_indices": "[%s]" % ",".join(str(i) for i in idx)},
+    params = {"feature_type": "fillet",
+              "radius_or_distance": float(node["radius"]),
+              "edge_indices": "[%s]" % ",".join(str(i) for i in idx)}
+    if node.get("tangent_propagate") is not None:
+        params["tangent_propagate"] = bool(node["tangent_propagate"])
+    return [Op("add_edge_feature", params,
                "fillet r=%g on edges %s" % (float(node["radius"]), idx))]
 
 
@@ -488,6 +537,8 @@ def lower_chamfer(node, edge_indices):
               "edge_indices": "[%s]" % ",".join(str(i) for i in idx)}
     if node.get("flip") is True:
         params["chamfer_flip"] = True
+    if node.get("tangent_propagate") is not None:
+        params["tangent_propagate"] = bool(node["tangent_propagate"])
     if ctype == "distance_distance":
         params["distance2"] = float(node["distance2"])
         note = "chamfer %g×%g on edges %s" % (float(node["distance"]), float(node["distance2"]), idx)
@@ -496,3 +547,152 @@ def lower_chamfer(node, edge_indices):
         params["angle"] = round(math.degrees(angle_rad), 6)
         note = "chamfer d=%g @ %.6g rad on edges %s" % (float(node["distance"]), angle_rad, idx)
     return [Op("add_edge_feature", params, note)]
+
+
+def lower_cosmetic_thread(node, edge_indices):
+    """cosmetic_thread -> ONE add_cosmetic_thread over resolver-matched circular edge indices."""
+    idx = sorted(int(i) for i in edge_indices)
+    ec = node.get("end_condition", "blind")
+    params = {
+        "edge_indices": "[%s]" % ",".join(str(i) for i in idx),
+        "diameter": float(node["diameter"]),
+        "end_condition": ec,
+        "depth": float(node["depth"]) if node.get("depth") is not None else 0.0,
+        "callout": str(node.get("callout") or ""),
+        "standard": str(node.get("standard") or "none"),
+        "standard_type": str(node.get("standard_type") or ""),
+        "size": str(node.get("size") or ""),
+        "shaded": bool(node.get("shaded", True)),
+    }
+    return [Op("add_cosmetic_thread", params,
+               "cosmetic_thread d=%g (%s) on edges %s" % (float(node["diameter"]), ec, idx))]
+
+
+def lower_hole_wizard(node, face_index):
+    """hole_wizard -> ONE hole_wizard call on the anchor-resolved planar face at 3D points."""
+    ht = node.get("hole_type", "tap")
+    default_ct = "with_callout" if ht in ("tap", "pipe_tap") else "none"
+    params = {
+        "face_index": int(face_index),
+        "points": json.dumps([[float(c) for c in pt] for pt in node["points"]]),
+        "hole_type": ht,
+        "standard": str(node.get("standard") or "iso"),
+        "fastener_type": str(node.get("fastener_type") or ""),
+        "size": str(node["size"]),
+        "end_condition": str(node.get("end_condition") or "blind"),
+        "depth": float(node["depth"]) if node.get("depth") is not None else -1.0,
+        "diameter": float(node["diameter"]) if node.get("diameter") is not None else -1.0,
+        "thread_depth": float(node["thread_depth"]) if node.get("thread_depth") is not None else -1.0,
+        "thread_class": str(node.get("thread_class") or ""),
+        "cosmetic_thread": str(node.get("cosmetic_thread") or default_ct),
+        "cbore_diameter": float(node["cbore_diameter"]) if node.get("cbore_diameter") is not None else -1.0,
+        "cbore_depth": float(node["cbore_depth"]) if node.get("cbore_depth") is not None else -1.0,
+        "csink_diameter": float(node["csink_diameter"]) if node.get("csink_diameter") is not None else -1.0,
+        "csink_angle": round(math.degrees(float(node["csink_angle"])), 6) if node.get("csink_angle") is not None else -1.0,
+        "reverse": bool(node.get("reverse", False)),
+    }
+    return [Op("hole_wizard", params,
+               "hole_wizard %s %s (%d pts) on face #%d"
+               % (ht, node["size"], len(node["points"]), int(face_index)))]
+
+
+def lower_shell(node, face_indices):
+    """shell -> ONE shell_feature call."""
+    idx = sorted(int(i) for i in face_indices)
+    params = {
+        "thickness": float(node["thickness"]),
+        "face_indices": "[%s]" % ",".join(str(i) for i in idx),
+        "outward": bool(node.get("outward", False)),
+    }
+    return [Op("shell_feature", params,
+               "shell t=%g removing faces %s" % (float(node["thickness"]), idx))]
+
+
+def lower_draft(node, face_indices, neutral_face_index=None):
+    """draft -> ONE draft_feature call (converts IR radians -> degrees)."""
+    idx = sorted(int(i) for i in face_indices)
+    angle_deg = round(math.degrees(float(node["angle"])), 6)
+    params = {
+        "angle": angle_deg,
+        "face_indices": "[%s]" % ",".join(str(i) for i in idx),
+        "flip": bool(node.get("flip", False)),
+        "step_draft": bool(node.get("step_draft", False)),
+    }
+    if neutral_face_index is not None:
+        params["neutral_face_index"] = int(neutral_face_index)
+    else:
+        params["neutral_plane"] = _PLANE[node["neutral"]["datum"]]
+    return [Op("draft_feature", params,
+               "draft %g deg on faces %s" % (angle_deg, idx))]
+
+
+def lower_thread(node, edge_index):
+    """thread -> ONE thread_feature call."""
+    params = {
+        "edge_index": int(edge_index),
+        "size": str(node["size"]),
+        "thread_type": str(node.get("thread_type") or "Metric Die"),
+        "end_condition": str(node.get("end_condition") or "blind"),
+        "depth": float(node.get("depth") or 0.015),
+        "revolutions": float(node.get("revolutions") or 5.0),
+        "method": str(node.get("method") or "cut"),
+        "right_handed": bool(node.get("right_handed", True)),
+        "offset": float(node.get("offset") or 0.0),
+        "reverse_offset": bool(node.get("reverse_offset", False)),
+        "reverse": bool(node.get("reverse", False)),
+        "trim_start": bool(node.get("trim_start", True)),
+        "trim_end": bool(node.get("trim_end", True)),
+    }
+    return [Op("thread_feature", params,
+               "thread %s (%s) on edge #%d" % (node["size"], params["thread_type"], int(edge_index)))]
+
+
+def lower_sketch_3d(node):
+    """sketch_3d -> ONE create_3d_sketch call."""
+    return [Op("create_3d_sketch",
+               {"segments": node["segments"], "close": bool(node.get("close", True))},
+               "3D sketch (%d segments)" % len(node["segments"]))]
+
+
+def lower_thicken(node):
+    """thicken -> ONE thicken_surface call."""
+    params = {
+        "thickness": float(node["thickness"]),
+        "operation": str(node.get("operation") or "boss"),
+        "side": str(node.get("side") or "both"),
+        "split_both": bool(node.get("split_both", True)),
+        "merge": bool(node.get("merge", True)),
+        "fill_volume": bool(node.get("fill_volume", False)),
+        "surface_body_index": int(node.get("surface_body_index", -1)),
+        "surface_body_name": str(node.get("surface_body_name") or ""),
+    }
+    return [Op("thicken_surface", params,
+               "thicken t=%g (%s, merge=%s)" % (params["thickness"], params["side"], params["merge"]))]
+
+
+def lower_helix(node, sketch_name=None):
+    """helix -> ONE helix_curve call."""
+    params = {
+        "sketch_name": sketch_name or "",
+        "defined_by": str(node.get("defined_by") or "pitch_rev"),
+        "pitch": float(node.get("pitch") or 0.01),
+        "revolutions": float(node.get("revolutions") or 5.0),
+        "height": float(node.get("height") or 0.05),
+        "start_angle_deg": float(node.get("start_angle_deg") or 0.0),
+        "clockwise": bool(node.get("clockwise", True)),
+        "reverse": bool(node.get("reverse", False)),
+        "taper_angle_deg": float(node.get("taper_angle_deg") or 0.0),
+        "taper_outward": bool(node.get("taper_outward", False)),
+    }
+    return [Op("helix_curve", params,
+               "helix (%s, pitch=%g, rev=%g)" % (params["defined_by"], params["pitch"], params["revolutions"]))]
+
+
+def lower_combine(node):
+    """combine -> ONE combine_bodies call."""
+    params = {
+        "operation": str(node.get("operation") or "add"),
+        "main_body_index": int(node.get("main_body_index", 0)),
+        "body_indices": json.dumps([int(i) for i in node["body_indices"]]) if node.get("body_indices") is not None else "",
+    }
+    return [Op("combine_bodies", params, "combine bodies (%s)" % params["operation"])]

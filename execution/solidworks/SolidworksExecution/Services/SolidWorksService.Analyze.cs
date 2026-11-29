@@ -58,12 +58,42 @@ namespace SolidworksExecution.Services
                             "ANALYSIS_FAILED",
                             "GetMassProperties2 returned null or insufficient data. Ensure the document has at least one solid body.");
 
-                    // GetMassProperties2 layout: [0]=cx, [1]=cy, [2]=cz, [3]=volume, [4]=surface_area
-                    results.Add($"volume={props[3]:G6}");
-                    results.Add($"surface_area={props[4]:G6}");
-                    results.Add($"cx={props[0]:G6}");
-                    results.Add($"cy={props[1]:G6}");
-                    results.Add($"cz={props[2]:G6}");
+                    // GetMassProperties2 layout: [0]=cx, [1]=cy, [2]=cz, [3]=volume, [4]=surface_area, [5]=mass
+                    var inv = System.Globalization.CultureInfo.InvariantCulture;
+                    results.Add(string.Format(inv, "volume={0:G6}", props[3]));
+                    results.Add(string.Format(inv, "surface_area={0:G6}", props[4]));
+                    results.Add(string.Format(inv, "cx={0:G6}", props[0]));
+                    results.Add(string.Format(inv, "cy={0:G6}", props[1]));
+                    results.Add(string.Format(inv, "cz={0:G6}", props[2]));
+                    if (props.Length >= 6)
+                    {
+                        double massKg = props[5];
+                        results.Add(string.Format(inv, "mass_kg={0:G6}", massKg));
+                        if (props[3] > 1e-12)
+                            results.Add(string.Format(inv, "density={0:G6}", massKg / props[3]));
+                    }
+                    if (modelDoc is IPartDoc mpPart)
+                    {
+                        try
+                        {
+                            string matName = mpPart.GetMaterialPropertyName2("", out string matDb);
+                            if (!string.IsNullOrEmpty(matName))
+                                results.Add($"material={matName}");
+                        }
+                        catch { }
+                        try
+                        {
+                            double[] tight = ComputeTightSolidBBox(mpPart);
+                            if (tight == null)
+                                tight = mpPart.GetPartBox(true) as double[];
+                            if (tight != null && tight.Length >= 6)
+                            {
+                                results.Add(string.Format(inv, "bbox=[{0},{1},{2},{3},{4},{5}]",
+                                    R6(tight[0]), R6(tight[1]), R6(tight[2]), R6(tight[3]), R6(tight[4]), R6(tight[5])));
+                            }
+                        }
+                        catch { }
+                    }
                 }
                 else if (analysisType == "geometry")
                 {
@@ -168,7 +198,17 @@ namespace SolidworksExecution.Services
                     double[] near = ParseVec3(p?.Value<string>("near"));
                     double[] axis = ParseVec3(p?.Value<string>("axis"));
                     int k = p?.Value<int?>("k") ?? 0;
-                    JObject edgeAnalysis = ReadEdges(partDoc, near, k, axis);
+                    string edgeType = (p?.Value<string>("edge_type") ?? "").Trim().ToLowerInvariant();
+                    double radiusFilter = p?.Value<double?>("radius") ?? 0.0;
+                    double radiusTol = p?.Value<double?>("radius_tol") ?? 0.0005;
+                    double? xMin = p?.Value<double?>("x_min");
+                    double? xMax = p?.Value<double?>("x_max");
+                    double? yMin = p?.Value<double?>("y_min");
+                    double? yMax = p?.Value<double?>("y_max");
+                    double? zMin = p?.Value<double?>("z_min");
+                    double? zMax = p?.Value<double?>("z_max");
+                    int limit = p?.Value<int?>("limit") ?? 0;
+                    JObject edgeAnalysis = ReadEdges(partDoc, near, k, axis, edgeType, radiusFilter, radiusTol, xMin, xMax, yMin, yMax, zMin, zMax, limit);
                     results.Add(edgeAnalysis.ToString(Newtonsoft.Json.Formatting.None));
                 }
                 else if (analysisType == "faces")
@@ -572,6 +612,10 @@ namespace SolidworksExecution.Services
                 TryReadEdgeFlange(feat, modelDoc, fj);
             else if (type == "MirrorPattern")
                 TryReadMirror(feat, modelDoc, fj);
+            else if (type == "HoleWzd")
+                TryReadHoleWizard(feat, fj);
+            else if (type == "CosmeticThread")
+                TryReadCosmeticThread(feat, fj);
 
             // Extrude/cut end-condition + depth (blind) + reverse flag, so a rebuild knows HOW it was made.
             var ex = ReadExtrude(feat);
@@ -663,6 +707,50 @@ namespace SolidworksExecution.Services
                 if (def.ReverseDirection) bj["reverse_direction"] = true;
                 if (def.SymmetricThickness) bj["symmetric_thickness"] = true;
                 fj["base_flange"] = bj;
+            }
+            catch { }
+        }
+
+        private void TryReadHoleWizard(IFeature feat, JObject fj)
+        {
+            try
+            {
+                var def = feat.GetDefinition() as IWizardHoleFeatureData2;
+                if (def == null) return;
+                var hj = new JObject();
+                hj["type_code"] = def.Type;
+                hj["standard"] = def.Standard;
+                hj["fastener_type"] = def.FastenerType;
+                hj["size"] = def.FastenerSize;
+                hj["end_condition"] = def.EndCondition;
+                if (def.Diameter > 0) hj["diameter"] = R6(def.Diameter);
+                if (def.Depth > 0) hj["depth"] = R6(def.Depth);
+                if (def.TapDrillDiameter > 0) hj["tap_drill_diameter"] = R6(def.TapDrillDiameter);
+                if (def.TapDrillDepth > 0) hj["tap_drill_depth"] = R6(def.TapDrillDepth);
+                if (def.ThreadDepth > 0) hj["thread_depth"] = R6(def.ThreadDepth);
+                if (!string.IsNullOrEmpty(def.ThreadClass)) hj["thread_class"] = def.ThreadClass;
+                hj["cosmetic_thread_type"] = def.CosmeticThreadType;
+                if (def.CounterBoreDiameter > 0) hj["cbore_diameter"] = R6(def.CounterBoreDiameter);
+                if (def.CounterBoreDepth > 0) hj["cbore_depth"] = R6(def.CounterBoreDepth);
+                if (def.CounterSinkDiameter > 0) hj["csink_diameter"] = R6(def.CounterSinkDiameter);
+                fj["hole_wizard"] = hj;
+            }
+            catch { }
+        }
+
+        private void TryReadCosmeticThread(IFeature feat, JObject fj)
+        {
+            try
+            {
+                var def = feat.GetDefinition() as ICosmeticThreadFeatureData;
+                if (def == null) return;
+                var cj = new JObject();
+                cj["diameter"] = R6(def.Diameter);
+                cj["blind_depth"] = R6(def.BlindDepth);
+                cj["end_condition"] = def.EndCondition;
+                if (!string.IsNullOrEmpty(def.ThreadCallout)) cj["callout"] = def.ThreadCallout;
+                if (!string.IsNullOrEmpty(def.Size)) cj["size"] = def.Size;
+                fj["cosmetic_thread"] = cj;
             }
             catch { }
         }
@@ -1378,14 +1466,60 @@ namespace SolidworksExecution.Services
             return fj;
         }
 
-        private JObject ReadEdges(IPartDoc partDoc, double[] near = null, int k = 0, double[] axis = null)
+        private static double[] ComputeTightSolidBBox(IPartDoc partDoc)
+        {
+            object[] bodies = partDoc.GetBodies2((int)swBodyType_e.swSolidBody, true) as object[];
+            if (bodies == null || bodies.Length == 0) return null;
+
+            double minX = double.PositiveInfinity, minY = double.PositiveInfinity, minZ = double.PositiveInfinity;
+            double maxX = double.NegativeInfinity, maxY = double.NegativeInfinity, maxZ = double.NegativeInfinity;
+            bool any = false;
+
+            foreach (var b in bodies)
+            {
+                var body = b as IBody2;
+                if (body == null) continue;
+                object[] faces = body.GetFaces() as object[];
+                if (faces == null) continue;
+                foreach (var fo in faces)
+                {
+                    var f = fo as IFace2;
+                    if (f == null) continue;
+                    try
+                    {
+                        var tris = f.GetTessTriangles(true) as float[];
+                        if (tris != null && tris.Length >= 3)
+                        {
+                            for (int i = 0; i + 2 < tris.Length; i += 3)
+                            {
+                                double x = tris[i], y = tris[i + 1], z = tris[i + 2];
+                                if (x < minX) minX = x; if (x > maxX) maxX = x;
+                                if (y < minY) minY = y; if (y > maxY) maxY = y;
+                                if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+                                any = true;
+                            }
+                        }
+                    }
+                    catch { }
+                }
+            }
+            return any ? new[] { minX, minY, minZ, maxX, maxY, maxZ } : null;
+        }
+
+        private JObject ReadEdges(
+            IPartDoc partDoc, double[] near = null, int k = 0, double[] axis = null,
+            string edgeType = "", double radiusFilter = 0.0, double radiusTol = 0.0005,
+            double? xMin = null, double? xMax = null,
+            double? yMin = null, double? yMax = null,
+            double? zMin = null, double? zMax = null,
+            int limit = 0)
         {
             var root = new JObject();
             var edgesArr = new JArray();
             int idx = 0;
-            // Edge enumeration is COM-round-trip-bound (SolidWorks is out-of-process). On a large part
-            // (gear = 304 edges) the per-edge curve calls dominated, so we keep them off the open-edge
-            // path (see below) and log the total for visibility on big models.
+            bool needCurveInfo = !string.IsNullOrEmpty(edgeType) || radiusFilter > 0.0;
+            bool hasBounds = xMin.HasValue || xMax.HasValue || yMin.HasValue || yMax.HasValue || zMin.HasValue || zMax.HasValue;
+
             var swTotal = System.Diagnostics.Stopwatch.StartNew();
             object[] bodies = partDoc.GetBodies2((int)swBodyType_e.swSolidBody, true) as object[];
             if (bodies != null)
@@ -1400,32 +1534,80 @@ namespace SolidworksExecution.Services
                     {
                         var edge = e as IEdge;
                         if (edge == null) continue;
-                        // BuildEdgeJson assigns the STABLE full-enumeration index `i` — kept even after a
-                        // near/k filter, so a filtered result still selects by the same index.
-                        edgesArr.Add(BuildEdgeJson(edge, idx++));
+                        int curIdx = idx++;
+                        var ej = BuildEdgeJson(edge, curIdx);
+
+                        if (hasBounds)
+                        {
+                            var mid = ej["mid"] as JArray;
+                            if (mid == null || mid.Count < 3) continue;
+                            double mx = mid[0].Value<double>(), my = mid[1].Value<double>(), mz = mid[2].Value<double>();
+                            if (xMin.HasValue && mx < xMin.Value) continue;
+                            if (xMax.HasValue && mx > xMax.Value) continue;
+                            if (yMin.HasValue && my < yMin.Value) continue;
+                            if (yMax.HasValue && my > yMax.Value) continue;
+                            if (zMin.HasValue && mz < zMin.Value) continue;
+                            if (zMax.HasValue && mz > zMax.Value) continue;
+                        }
+
+                        if (needCurveInfo)
+                        {
+                            try
+                            {
+                                var curve = edge.IGetCurve();
+                                if (curve == null) continue;
+                                bool isCirc = curve.IsCircle();
+                                bool isLine = !isCirc && curve.IsLine();
+                                string ctype = isCirc ? "circle" : (isLine ? "line" : "spline");
+                                if (!string.IsNullOrEmpty(edgeType) && ctype != edgeType) continue;
+                                ej["type"] = ctype;
+                                if (isCirc)
+                                {
+                                    var cp = curve.CircleParams as double[];
+                                    if (cp != null && cp.Length >= 7)
+                                    {
+                                        double r = cp[6];
+                                        if (radiusFilter > 0.0 && Math.Abs(r - radiusFilter) > radiusTol) continue;
+                                        ej["radius"] = R6(r);
+                                        ej["center"] = new JArray { R6(cp[0]), R6(cp[1]), R6(cp[2]) };
+                                    }
+                                    else if (radiusFilter > 0.0) continue;
+                                }
+                                else if (radiusFilter > 0.0) continue;
+                            }
+                            catch { if (needCurveInfo) continue; }
+                        }
+
+                        edgesArr.Add(ej);
                     }
                 }
             }
             swTotal.Stop();
-            ExecLog.Write($"ReadEdges: edges={edgesArr.Count} total={swTotal.ElapsedMilliseconds}ms near={(near != null)} k={k}");
-            int totalCount = edgesArr.Count;
+            ExecLog.Write($"ReadEdges: matched={edgesArr.Count}/{idx} total={swTotal.ElapsedMilliseconds}ms near={(near != null)} k={k} type='{edgeType}' r={radiusFilter}");
+            int totalCount = idx;
 
+            JArray finalArr = edgesArr;
             if (near != null)
             {
-                // The edge's representative point is its `mid`; the direction filter (axis) compares the
-                // edge's CHORD direction (start→end) — for a curved edge that's the chord, documented.
-                var filtered = NarrowByNear(edgesArr, near, k, axis, "mid",
+                finalArr = NarrowByNear(edgesArr, near, k, axis, "mid",
                     (ej) => EdgeChordDir(ej));
-                root["edge_count"] = filtered.Count;
-                root["total_edge_count"] = totalCount;
                 root["near"] = new JArray { R6(near[0]), R6(near[1]), R6(near[2]) };
                 if (k > 0) root["k"] = k;
                 if (axis != null) root["axis"] = new JArray { R6(axis[0]), R6(axis[1]), R6(axis[2]) };
-                root["edges"] = filtered;
-                return root;
             }
-            root["edge_count"] = totalCount;
-            root["edges"] = edgesArr;
+
+            if (limit > 0 && finalArr.Count > limit)
+            {
+                var trimmed = new JArray();
+                for (int i = 0; i < limit; i++) trimmed.Add(finalArr[i]);
+                finalArr = trimmed;
+            }
+
+            root["edge_count"] = finalArr.Count;
+            if (finalArr.Count != totalCount) root["total_edge_count"] = totalCount;
+            if (!string.IsNullOrEmpty(edgeType)) root["edge_type"] = edgeType;
+            if (radiusFilter > 0.0) root["radius"] = radiusFilter;
+            root["edges"] = finalArr;
             return root;
         }
 

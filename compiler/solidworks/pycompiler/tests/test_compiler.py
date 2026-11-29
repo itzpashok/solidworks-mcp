@@ -104,7 +104,11 @@ class FakePort(ExecutionPort):
                   "add_edge_feature": "Radyus%d" % self._sv,
                   "create_rib": "Feder%d" % self._sv,
                   "create_pattern": "DairPatern%d" % self._sv,
-                  "sheet_metal_feature": "SacFeature%d" % self._sv}
+                  "sheet_metal_feature": "SacFeature%d" % self._sv,
+                  "create_3d_sketch": "3DEskiz%d" % self._sv,
+                  "helix_curve": "Helis%d" % self._sv,
+                  "thicken_surface": "Kalinlastir%d" % self._sv,
+                  "combine_bodies": "Birlestir%d" % self._sv}
         feats = [_names[tool]] if tool in _names else []
         resp = {"status": "COMPLETED", "stateVersion": self._sv, "cadState": {"features": feats}}
         if tool == "create_sketch":
@@ -1410,6 +1414,205 @@ def test_rib_reverse_thickness_dir_passthrough():
     assert r.status == "COMPLETED", r.to_dict()
     rib = port.calls[-1][1]
     assert rib == {"thickness": 0.005, "two_sided": False, "reverse_thickness_dir": True}
+
+
+def test_cosmetic_thread_lowering_and_validation():
+    # Edge anchors resolve to indices -> ONE add_cosmetic_thread call.
+    edges = [
+        {"i": 10, "start": [0.0, 0.0, 0.0], "end": [0.0, 0.0, 0.0], "mid": [0.0051, 0.0, 0.003], "length": 0.032044},
+        {"i": 11, "start": [0.02, 0.0, 0.0], "end": [0.02, 0.0, 0.0], "mid": [0.0251, 0.0, 0.003], "length": 0.032044},
+    ]
+    g = {
+        "schema_version": "0.7.2-draft", "units": "meters",
+        "nodes": [
+            {"id": "b1", "type": "box", "width": 0.1, "depth": 0.1, "height": 0.04},
+            {"id": "ct1", "type": "cosmetic_thread", "diameter": 0.012, "end_condition": "blind",
+             "depth": 0.022, "callout": "M12-6H",
+             "edges": [{"near": [0.0051, 0.0, 0.003]}, {"near": [0.0251, 0.0, 0.003]}]},
+        ],
+    }
+    port = FakePort(edges=json.dumps({"edges": edges}))
+    r = compile_and_run(port, g)
+    assert r.status == "COMPLETED", r.to_dict()
+    tool, params = port.calls[-1]
+    assert tool == "add_cosmetic_thread"
+    assert params["edge_indices"] == "[10,11]"
+    assert params["diameter"] == 0.012 and params["depth"] == 0.022 and params["callout"] == "M12-6H"
+
+    # Validation rejections: blind without depth, empty edges, non-positive diameter.
+    for bad in [
+        {"id": "ct1", "type": "cosmetic_thread", "diameter": 0.012, "edges": [{"near": [0, 0, 0]}]},
+        {"id": "ct1", "type": "cosmetic_thread", "diameter": 0.012, "depth": 0.02, "edges": []},
+        {"id": "ct1", "type": "cosmetic_thread", "diameter": 0, "depth": 0.02, "edges": [{"near": [0, 0, 0]}]},
+    ]:
+        p2 = FakePort()
+        r2 = compile_and_run(p2, {"schema_version": "0.7.2-draft", "units": "meters", "nodes": [bad]})
+        assert r2.status == "FAILED" and r2.error["code"] == "VALIDATION_FAILED", r2.to_dict()
+        assert p2.calls == []
+
+
+def test_hole_wizard_lowering_and_validation():
+    # Face anchor resolves to face_index -> ONE hole_wizard call with csink_angle converted rad->deg.
+    faces = [
+        {"i": 4, "planar": True, "normal": [0.0, 0.0, 1.0], "point": [0.0, 0.0, 0.04], "area": 0.01},
+    ]
+    g = {
+        "schema_version": "0.7.2-draft", "units": "meters",
+        "nodes": [
+            {"id": "b1", "type": "box", "ref": {"datum": "front"}, "width": 0.1, "depth": 0.1, "height": 0.04},
+            {"id": "hw1", "type": "hole_wizard",
+             "ref": {"face": {"near": [0.0, 0.0, 0.04]}},
+             "points": [[-0.02, 0.0, 0.04], [0.02, 0.0, 0.04]],
+             "hole_type": "tap", "standard": "iso", "size": "M12",
+             "end_condition": "blind", "depth": 0.027, "thread_depth": 0.022,
+             "thread_class": "6H", "cosmetic_thread": "with_callout",
+             "csink_diameter": 0.013, "csink_angle": 1.5707963268},
+        ],
+    }
+    port = FakePort(faces=json.dumps({"faces": faces}))
+    r = compile_and_run(port, g)
+    assert r.status == "COMPLETED", r.to_dict()
+    tool, params = port.calls[-1]
+    assert tool == "hole_wizard"
+    assert params["face_index"] == 4
+    assert json.loads(params["points"]) == [[-0.02, 0.0, 0.04], [0.02, 0.0, 0.04]]
+    assert params["hole_type"] == "tap" and params["size"] == "M12"
+    assert params["thread_depth"] == 0.022 and params["thread_class"] == "6H"
+    assert abs(params["csink_angle"] - 90.0) < 1e-4
+
+    # Validation rejections: missing size, empty points, bad hole_type, missing face anchor.
+    for bad in [
+        {"id": "hw1", "type": "hole_wizard", "ref": {"face": {"near": [0, 0, 0]}}, "points": [[0, 0, 0]]},
+        {"id": "hw1", "type": "hole_wizard", "ref": {"face": {"near": [0, 0, 0]}}, "points": [], "size": "M12"},
+        {"id": "hw1", "type": "hole_wizard", "ref": {"face": {"near": [0, 0, 0]}}, "points": [[0, 0, 0]], "size": "M12", "hole_type": "laser"},
+        {"id": "hw1", "type": "hole_wizard", "points": [[0, 0, 0]], "size": "M12"},
+    ]:
+        p2 = FakePort()
+        r2 = compile_and_run(p2, {"schema_version": "0.7.2-draft", "units": "meters", "nodes": [bad]})
+        assert r2.status == "FAILED" and r2.error["code"] == "VALIDATION_FAILED", r2.to_dict()
+        assert p2.calls == []
+
+
+def test_shell_draft_thread_and_cut_variants():
+    faces = [
+        {"i": 0, "planar": True, "normal": [0.0, 1.0, 0.0], "point": [0.0, 0.04, 0.0], "area": 0.01},
+        {"i": 1, "planar": True, "normal": [1.0, 0.0, 0.0], "point": [0.05, 0.02, 0.0], "area": 0.004},
+        {"i": 2, "planar": False, "kind": "cylinder", "origin": [0.0, 0.08, 0.0], "axis": [0.0, 0.0, 1.0],
+         "radius": 0.1, "point": [0.1, 0.08, 0.02], "area": 0.025},
+    ]
+    edges = [
+        {"i": 9, "start": [0.006, 0.0, 0.045], "end": [0.006, 0.0, 0.045],
+         "mid": [-0.006, 0.0, 0.045], "length": 0.037699},
+    ]
+    g = {
+        "schema_version": "0.7.2-draft", "units": "meters",
+        "nodes": [
+            {"id": "b1", "type": "box", "ref": {"datum": "top"}, "width": 0.1, "depth": 0.08, "height": 0.04},
+            {"id": "dr1", "type": "draft", "angle": 0.05236, "neutral": {"datum": "top"},
+             "faces": [{"near": [0.05, 0.02, 0.0]}]},
+            {"id": "sh1", "type": "shell", "thickness": 0.004, "faces": [{"near": [0.0, 0.04, 0.0]}]},
+            {"id": "th1", "type": "thread", "edge": {"near": [-0.006, 0.0, 0.045]},
+             "size": "M12x1.75", "depth": 0.015},
+            {"id": "lp1", "type": "linear_pattern", "feature": "b1",
+             "direction": "x", "count": 2, "spacing": 0.05,
+             "direction2": "y", "count2": 2, "spacing2": 0.04, "flip2": True},
+            {"id": "cp1", "type": "circular_pattern", "feature": "b1",
+             "axis": {"face": {"near": [0.1, 0.08, 0.02]}}, "count": 6, "angle_deg": 360.0},
+        ],
+    }
+    port = FakePort(faces=json.dumps({"faces": faces}), edges=json.dumps({"edges": edges}))
+    r = compile_and_run(port, g)
+    assert r.status == "COMPLETED", r.to_dict()
+    tools = [t for t, _ in port.calls]
+    assert "draft_feature" in tools and "shell_feature" in tools and "thread_feature" in tools
+    lp_call = [p for t, p in port.calls if t == "create_pattern" and p.get("pattern_type") == "linear"][0]
+    assert lp_call["count2"] == 2 and lp_call["direction2"] == "Y" and lp_call["flip2"] is True
+    cp_call = [p for t, p in port.calls if t == "create_pattern" and p.get("pattern_type") == "circular"][0]
+    assert cp_call["axis_face_index"] == 2 and "axis_name" not in cp_call
+
+
+def test_revolve_sweep_loft_cut_and_batch_sketch():
+    # Sketch with >= 8 entities lowers to ONE add_sketch_entities batch call.
+    pts = [{"kind": "circle", "cx": 0.01 * i, "cy": 0.0, "diameter": 0.004} for i in range(10)]
+    g = {
+        "schema_version": "0.7.2-draft", "units": "meters",
+        "nodes": [
+            {"id": "s1", "type": "sketch", "ref": {"datum": "front"}, "profile": pts},
+            {"id": "rc1", "type": "revolve", "sketch": "s1", "operation": "cut",
+             "axis": {"x1": 0, "y1": 0, "x2": 0, "y2": 0.05}},
+        ],
+    }
+    port = FakePort()
+    r = compile_and_run(port, g)
+    assert r.status == "COMPLETED", r.to_dict()
+    assert _tools(port) == ["create_sketch", "add_sketch_entities", "extrude_feature"]
+    assert len(port.calls[1][1]["segments"]) == 10
+    assert port.calls[2][1]["feature_type"] == "revolve_cut"
+
+
+def test_surface_loft_thicken_3d_sketch_combine_and_body_pattern():
+    g = {
+        "schema_version": "0.7.2-draft", "units": "meters",
+        "nodes": [
+            {"id": "s1", "type": "sketch", "ref": {"datum": "top"},
+             "profile": [{"kind": "line", "x1": 0.01, "y1": 0.0, "x2": 0.05, "y2": 0.0}]},
+            {"id": "s2", "type": "sketch", "ref": {"datum": "top", "offset": 0.03},
+             "profile": [{"kind": "line", "x1": 0.01, "y1": 0.01, "x2": 0.05, "y2": 0.02}]},
+            {"id": "g1", "type": "sketch_3d",
+             "segments": [{"entity_type": "line", "x1": 0.05, "y1": 0.0, "z1": 0.0, "x2": 0.05, "y2": 0.03, "z2": -0.02}]},
+            {"id": "sl1", "type": "surface_loft", "profiles": ["s1", "s2"], "guide_curves": ["g1"]},
+            {"id": "th1", "type": "thicken", "thickness": 0.0025, "side": "both", "merge": False},
+            {"id": "cp1", "type": "circular_pattern", "pattern_bodies": True, "body_indices": [-1],
+             "axis": {"datums": ["front", "right"]}, "count": 6, "angle_deg": 360.0},
+            {"id": "cb1", "type": "combine", "operation": "add"},
+        ],
+    }
+    port = FakePort()
+    r = compile_and_run(port, g)
+    assert r.status == "COMPLETED", r.to_dict()
+    tools = _tools(port)
+    assert "create_3d_sketch" in tools
+    assert "thicken_surface" in tools
+    assert "combine_bodies" in tools
+    sl_call = [p for t, p in port.calls if t == "extrude_feature" and p.get("feature_type") == "surface_loft"][0]
+    assert len(json.loads(sl_call["profiles"])) == 2
+    assert len(json.loads(sl_call["guide_curves"])) == 1
+    cp_call = [p for t, p in port.calls if t == "create_pattern"][0]
+    assert cp_call["pattern_bodies"] is True and cp_call["body_indices"] == "[-1]"
+
+
+def test_helix_sweep_thin_extrude_and_edge_filter_fillet():
+    edges = [{"i": 43, "start": [0, 0, -0.0135], "end": [0, 0, -0.0135], "mid": [0, 0, 0.0135],
+              "type": "circle", "radius": 0.0135}]
+    g = {
+        "schema_version": "0.7.2-draft", "units": "meters",
+        "nodes": [
+            {"id": "s_circ", "type": "sketch", "ref": {"datum": "top"},
+             "profile": [{"kind": "circle", "diameter": 0.04}]},
+            {"id": "h1", "type": "helix", "sketch": "s_circ", "defined_by": "pitch_rev",
+             "pitch": 0.01, "revolutions": 3.0},
+            {"id": "s_prof", "type": "sketch", "ref": {"datum": "front"},
+             "profile": [{"kind": "circle", "cx": 0.02, "cy": 0.0, "diameter": 0.004}]},
+            {"id": "sw1", "type": "sweep", "sketch": "s_prof", "path": "h1", "merge": False},
+            {"id": "s_wall", "type": "sketch", "ref": {"datum": "top"},
+             "profile": [{"kind": "line", "x1": 0.0, "y1": 0.0, "x2": 0.05, "y2": 0.0}]},
+            {"id": "ex_thin", "type": "extrude", "sketch": "s_wall", "operation": "boss",
+             "depth": 0.02, "thin_thickness": 0.003, "thin_type": "mid_plane", "merge": False},
+            {"id": "f1", "type": "fillet", "radius": 0.001,
+             "edge_filter": {"edge_type": "circle", "radius": 0.0135, "y_min": -0.001, "y_max": 0.001}},
+        ],
+    }
+    port = FakePort(edges=json.dumps({"edges": edges}))
+    r = compile_and_run(port, g)
+    assert r.status == "COMPLETED", r.to_dict()
+    tools = _tools(port)
+    assert "helix_curve" in tools
+    sw_call = [p for t, p in port.calls if t == "extrude_feature" and p.get("feature_type") == "sweep"][0]
+    assert sw_call["merge"] is False and sw_call["path_sketch"]
+    thin_call = [p for t, p in port.calls if t == "extrude_feature" and p.get("feature_type") == "boss"][0]
+    assert thin_call["thin_thickness"] == 0.003 and thin_call["thin_type"] == "mid_plane"
+    fillet_call = [p for t, p in port.calls if t == "add_edge_feature"][0]
+    assert fillet_call["edge_indices"] == "[43]"
 
 
 _TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]

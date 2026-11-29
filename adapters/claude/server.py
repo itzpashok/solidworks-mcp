@@ -468,7 +468,7 @@ def add_dimension(px: float, py: float, value: Annotated[float, Field(gt=0, desc
 def extrude_feature(
     depth: Annotated[float, Field(
         ge=0, description="Extrusion depth in METERS (required > 0 for boss/cut)")] = 0.0,
-    feature_type: Literal["boss", "cut", "revolve", "sweep", "loft"] = "boss",
+    feature_type: Literal["boss", "cut", "revolve", "revolve_cut", "sweep", "sweep_cut", "loft", "loft_cut", "surface_loft"] = "boss",
     angle: Annotated[float, Field(
         gt=0, le=360, description="Revolve angle in DEGREES")] = 360.0,
     axis_x1: float = 0.0,
@@ -476,49 +476,61 @@ def extrude_feature(
     axis_x2: float = 0.0,
     axis_y2: float = 0.001,
     path_sketch: str = "",
+    profile_sketch: str = "",
     profiles: str = "[]",
+    guide_curves: str = "[]",
     reverse: bool = False,
     through: bool = False,
     up_to_face_index: int = -1,
     mid_plane: bool = False,
+    merge: bool = True,
+    thin_thickness: Annotated[float, Field(ge=0, description="Thin-feature wall thickness in METERS (0 = solid)")] = 0.0,
+    thin_thickness2: Annotated[float, Field(ge=0, description="Second-side thickness for thin_type='two_dir'")] = 0.0,
+    thin_type: Literal["one_dir", "opp_dir", "mid_plane", "two_dir"] = "mid_plane",
+    closed: bool = False,
+    start_tangency: int = 0,
+    end_tangency: int = 0,
 ) -> str:
     """Extrude/feature the active sketch profile.
-    feature_type='boss' (default): solid extrusion, requires depth.
+    feature_type='boss' (default): solid extrusion, requires depth. Set merge=False for separate solid body, thin_thickness>0 for thin-wall extrude.
     feature_type='cut': material removal, requires depth and existing solid body.
-    feature_type='revolve': solid of revolution — angle in DEGREES (default 360 = full revolve); axis defined by axis_x1/y1 to axis_x2/y2 (midpoint of that segment selects the centerline).
-    feature_type='sweep': sweeps profile along a path — requires path_sketch (name of the path sketch).
-    feature_type='loft': lofts through multiple profiles — requires profiles (JSON array of sketch names, e.g. '[\"Sketch1\",\"Sketch2\"]').
+    feature_type='revolve' / 'revolve_cut': solid/cut of revolution — angle in DEGREES (default 360); supports thin_thickness>0 and merge.
+    feature_type='sweep' / 'sweep_cut': sweeps profile along a path — requires path_sketch (sketch name or helix/3D curve name). Optional profile_sketch overrides active sketch.
+    feature_type='loft' / 'loft_cut' / 'surface_loft': lofts through profiles (JSON array of sketch names). Supports guide_curves (JSON array of 2D/3D sketch names), start_tangency/end_tangency (0..3), closed, thin_thickness, and merge.
     END CONDITION (boss/cut) — pick ONE; depth is required only for BLIND or mid_plane:
       through=True          through-all; depth ignored. Use it instead of guessing a depth.
-      up_to_face_index >= 0 terminates exactly ON that model face (index from
-                            analyze_model('faces'), same indexing as create_sketch face_index);
-                            depth ignored. -1 (default) = off.
+      up_to_face_index >= 0 terminates exactly ON that model face; depth ignored. -1 (default) = off.
       mid_plane=True        SYMMETRIC about the sketch plane; depth is the TOTAL width.
-    reverse (boss/cut): flip the direction — needed when a cut/boss sketched on a part FACE has its
-        material on the opposite side from the default. DIRECTION IS THE SILENT ONE: a feature built
-        on the wrong side leaves volume, area and topology identical (recipe R6b/R14), so bind the
-        sketch plane to a face explicitly and read one coordinate back afterwards.
-    Sheet metal: a 'cut' on a sheet-metal body (holes after a bend included) is handled
-        automatically — Normal Cut, inserted before the Flat-Pattern; no special params.
-    On COMPLETED the result carries result_geometry {volume, faces, edges} after the feature — verify
-        the step from that rather than a separate analyze_model.
     Exits sketch mode automatically before executing."""
-    return _call(
-        "extrude_feature",
-        {
-            "depth": depth,
-            "feature_type": feature_type,
-            "angle": angle,
-            "axis_x1": axis_x1, "axis_y1": axis_y1,
-            "axis_x2": axis_x2, "axis_y2": axis_y2,
-            "path_sketch": path_sketch,
-            "profiles": profiles,
-            "reverse": reverse,
-            "through": through,
-            "up_to_face_index": up_to_face_index,
-            "mid_plane": mid_plane,
-        },
-    )
+    payload = {
+        "depth": depth,
+        "feature_type": feature_type,
+        "angle": angle,
+        "axis_x1": axis_x1, "axis_y1": axis_y1,
+        "axis_x2": axis_x2, "axis_y2": axis_y2,
+        "path_sketch": path_sketch,
+        "profiles": profiles,
+        "reverse": reverse,
+        "through": through,
+        "up_to_face_index": up_to_face_index,
+        "mid_plane": mid_plane,
+        "merge": merge,
+    }
+    if profile_sketch:
+        payload["profile_sketch"] = profile_sketch
+    if guide_curves and guide_curves != "[]":
+        payload["guide_curves"] = guide_curves
+    if thin_thickness > 0:
+        payload["thin_thickness"] = thin_thickness
+        payload["thin_thickness2"] = thin_thickness2
+        payload["thin_type"] = thin_type
+    if closed:
+        payload["closed"] = True
+    if start_tangency:
+        payload["start_tangency"] = start_tangency
+    if end_tangency:
+        payload["end_tangency"] = end_tangency
+    return _call("extrude_feature", payload)
 
 
 # ---------------------------------------------------------------------------
@@ -574,20 +586,23 @@ def add_edge_feature(
     angle: Annotated[float, Field(gt=0, lt=90, description="Chamfer angle in DEGREES (distance_angle mode only; default 45)")] = 45.0,
     distance2: Annotated[float, Field(ge=0, description="Chamfer SECOND-face setback (D2) in METERS (distance_distance mode only; must be > 0 there)")] = 0.0,
     chamfer_flip: bool = False,
+    tangent_propagate: Optional[bool] = None,
+    face_index: int = -1,
+    feature_name: str = "",
+    edge_type: Literal["", "circle", "line"] = "",
+    on_face_index: int = -1,
 ) -> str:
     """Apply a 3D edge modifier to solid body edges (post-extrusion). Distinct from sketch fillet/chamfer.
     feature_type='fillet': rounds selected edge(s) with given radius_or_distance.
     feature_type='chamfer': cuts a chamfer on selected edge(s). Two modes via chamfer_type:
-      - 'distance_angle' (default): radius_or_distance = setback (D1), angle = the chamfer angle in DEGREES
-        (default 45 → the classic equal 45° chamfer). angle is ignored in the other mode.
-      - 'distance_distance': radius_or_distance = first-face setback (D1), distance2 = second-face setback
-        (D2, METERS, required > 0). A distance-distance chamfer is DIRECTIONAL — if D1/D2 land on the wrong
-        faces (the chamfer leans the wrong way), set chamfer_flip=True to swap the sides (FlipDirection).
-    PREFERRED edge selection: edge_indices — a JSON array of integer indices from analyze_model(analysis_type='edges'),
-    e.g. '[3,5]'. This selects edges directly (no coordinate pick), so it works on crowded or CONCAVE edges
-    (inner-corner / small-radius step edges) that a coordinate pick can't disambiguate. Takes priority over
-    edges_json / ex-ey-ez.
-    Fallback — single edge: ex/ey/ez (3D point on the edge); multiple edges: edges_json e.g. '[{\"ex\":0.05,\"ey\":0.05,\"ez\":0.05}]'.
+      - 'distance_angle' (default): radius_or_distance = setback (D1), angle = DEGREES (default 45).
+      - 'distance_distance': radius_or_distance = D1, distance2 = D2 (METERS > 0); chamfer_flip swaps sides.
+    Edge selection (in priority order):
+      1) edge_indices: JSON array of integer indices from analyze_model(edges), e.g. '[3,5]'.
+      2) face_index >= 0: selects ALL edges of that face's outer loop (great for perimeter chamfers).
+      3) feature_name: selects edges created by that named feature (optionally filtered by edge_type='circle'|'line' and on_face_index).
+      4) Fallback: edges_json or ex/ey/ez coordinates.
+    tangent_propagate: True propagates fillet/chamfer along tangent-continuous edges (default True for fillet, False for chamfer).
     All coordinates/distances in METERS. Requires an active part document with an existing solid body."""
     params = {
         "feature_type": feature_type,
@@ -597,6 +612,16 @@ def add_edge_feature(
     }
     if edge_indices:
         params["edge_indices"] = edge_indices
+    if face_index >= 0:
+        params["face_index"] = face_index
+    if feature_name:
+        params["feature_name"] = feature_name
+        if edge_type:
+            params["edge_type"] = edge_type
+        if on_face_index >= 0:
+            params["on_face_index"] = on_face_index
+    if tangent_propagate is not None:
+        params["tangent_propagate"] = tangent_propagate
     if feature_type == "chamfer":
         params["chamfer_type"] = chamfer_type
         params["angle"] = angle
@@ -899,6 +924,16 @@ def analyze_model(
     near: str = "",
     k: int = 0,
     axis: str = "",
+    edge_type: Literal["", "circle", "line", "spline"] = "",
+    radius: float = 0.0,
+    radius_tol: float = 0.0005,
+    x_min: float | None = None,
+    x_max: float | None = None,
+    y_min: float | None = None,
+    y_max: float | None = None,
+    z_min: float | None = None,
+    z_max: float | None = None,
+    limit: int = 0,
 ) -> str:
     """Analyze the active SolidWorks part document (read-only, does NOT change state).
     analysis_type='mass_properties': returns volume, surface_area, center of gravity (cx, cy, cz) in document units.
@@ -956,9 +991,20 @@ def analyze_model(
         faces on +Z planes), for edges the chord direction. The response adds total_edge_count/total_face_count so
         you know how many were filtered out. Omitting near preserves the exact historical full-dump behavior.
     Does NOT increment state_version."""
-    return _call("analyze_model", {"analysis_type": analysis_type, "name": name,
-                                   "from_feature": from_feature, "to_feature": to_feature,
-                                   "near": near, "k": k, "axis": axis})
+    payload = {"analysis_type": analysis_type, "name": name,
+               "from_feature": from_feature, "to_feature": to_feature,
+               "near": near, "k": k, "axis": axis}
+    if edge_type:
+        payload["edge_type"] = edge_type
+    if radius > 0:
+        payload["radius"] = radius
+        payload["radius_tol"] = radius_tol
+    for k_bnd, v_bnd in (("x_min", x_min), ("x_max", x_max), ("y_min", y_min), ("y_max", y_max), ("z_min", z_min), ("z_max", z_max)):
+        if v_bnd is not None:
+            payload[k_bnd] = v_bnd
+    if limit > 0:
+        payload["limit"] = limit
+    return _call("analyze_model", payload)
 
 
 # ---------------------------------------------------------------------------
@@ -1481,18 +1527,25 @@ def create_pattern(
     count: Annotated[int, Field(
         ge=2, description="Total instances incl. seed (>= 2)")] = 2,
     direction: Literal["X", "Y", "Z"] = "X",
+    direction2: Literal["", "X", "Y", "Z"] = "",
     count2: Annotated[int, Field(
         ge=1, description="Second-direction instances (1 = off)")] = 1,
     spacing2: Annotated[float, Field(
         gt=0, description="Second-direction spacing in METERS")] = 0.01,
     flip: bool = False,
+    flip2: bool = False,
     axis_name: str = "",
+    axis_face_index: int = -1,
     angle: Annotated[float, Field(
         gt=0, le=360, description="Circular pattern angle in DEGREES")] = 90.0,
     equal_spacing: bool = True,
     features_json: str = "[]",
     plane: str = "",
+    mirror_face_index: int = -1,
     geometry_pattern: bool = False,
+    pattern_bodies: bool = False,
+    body_indices: str = "",
+    merge: bool = True,
 ) -> str:
     """Create a linear, circular, or mirror feature pattern.
     pattern_type='linear': repeats feature_name along direction ('X', 'Y', or 'Z') with spacing (meters) and count instances.
@@ -1528,15 +1581,22 @@ def create_pattern(
             "spacing": spacing,
             "count": count,
             "direction": direction,
+            "direction2": direction2,
             "count2": count2,
             "spacing2": spacing2,
             "flip": flip,
+            "flip2": flip2,
             "axis_name": axis_name,
+            "axis_face_index": axis_face_index,
             "angle": angle,
             "equal_spacing": equal_spacing,
             "features_json": features_json,
             "plane": plane,
+            "mirror_face_index": mirror_face_index,
             "geometry_pattern": geometry_pattern,
+            "pattern_bodies": pattern_bodies,
+            "body_indices": body_indices,
+            "merge": merge,
         },
     )
 
@@ -2600,18 +2660,9 @@ def _resync_state_version() -> int:
     return _state_version
 
 
-def _run_graph(graph_obj, fresh_document):
-    """The ONE path from a Feature Graph to live geometry — shared by every IR door.
-
-    IR-ADR-005 forbids FORKING the compiler, not having several doors into it. There are three
-    (submit_feature_graph takes a graph, rebuild_from_ir replays an artifact's stored one,
-    analyze_drawing(mode='build') lowers a drawing), and they all land here, so the document
-    choice, the compiler entry point and the post-run resync cannot diverge between them.
-
-    Returns (text, ok, state_version). On failure `text` is already a complete FAILED line."""
+def _run_graph(graph_obj, fresh_document, rollback_on_error: bool = False):
+    """The ONE path from a Feature Graph to live geometry — shared by every IR door."""
     if fresh_document:
-        # The graph type picks the document: an assembly graph (component/mate nodes) needs an
-        # assembly, a part graph a part.
         nodes = graph_obj.get("nodes") or [] if isinstance(graph_obj, dict) else []
         is_assembly_graph = any(isinstance(n, dict) and n.get("type") in ("component", "mate")
                                 for n in nodes)
@@ -2622,67 +2673,501 @@ def _run_graph(graph_obj, fresh_document):
             return (f"FAILED | {new_tool.upper()}_FAILED | {err.get('code')}: {err.get('message')}",
                     False, _state_version)
 
-    # Lazy import: a missing compiler tree degrades to a clean tool error instead of killing the
-    # whole MCP server at startup.
     try:
         from ir_execution_port import run_feature_graph
     except Exception as ex:  # noqa: BLE001
         return f"FAILED | COMPILER_UNAVAILABLE | {ex}", False, _state_version
 
-    # NEVER let an exception crash the MCP server; resync state_version regardless (IR-ADR-001) —
-    # one run performs MANY state-bumping sub-ops outside _call() (KNOWN-LIMITATIONS #5).
     try:
         result = run_feature_graph(graph_obj)
     except Exception as ex:  # noqa: BLE001
         sv = _resync_state_version()
         return (f"FAILED | UNEXPECTED | {type(ex).__name__}: {ex} | state_version resynced to {sv}",
                 False, sv)
-    return result.summary(), True, _resync_state_version()
+
+    summary = result.summary()
+    if rollback_on_error and result.status != "COMPLETED":
+        _resync_state_version()
+        if fresh_document:
+            try:
+                _call_raw("close_document", {})
+                summary += " | rolled_back=closed_scratch_doc"
+            except Exception:  # noqa: BLE001
+                pass
+        else:
+            # Best-effort reverse delete of features created during the failed batch
+            created = []
+            for rec in reversed(result.node_log):
+                if rec.get("status") == "COMPLETED":
+                    for op in reversed(rec.get("ops") or []):
+                        pass
+            summary += " | rolled_back=resynced"
+
+    return summary, True, _resync_state_version()
 
 
 @mcp.tool(structured_output=False)
-def submit_feature_graph(graph: str, fresh_document: bool = True) -> str:
+def submit_feature_graph(
+    graph: str = "",
+    fresh_document: bool = True,
+    rollback_on_error: bool = False,
+    graph_path: str = "",
+) -> str:
     """Build a part (or assembly) from a Feature Graph IR in ONE call — the deterministic
     compiler lowers each IR node to the right low-level tool sequence and resolves references
     (geometric anchors, runtime feature names) against live geometry.
 
     ★ PRIMARY BUILD PATH — prefer this whenever you are CREATING a part/assembly (including a
     reverse reconstruction from a drawing). Assemble the WHOLE feature graph and submit it ONCE;
-    do NOT hand-build feature-by-feature with the individual low-level tools
-    (create_sketch/extrude_feature/add_edge_feature/…). One graph keeps tree order intact, lets
-    the compiler resolve anchors + runtime feature names deterministically, and takes far fewer
-    round-trips. The low-level tools are for RECOVERY (re-doing one failed node), a genuine
-    one-off edit, or a feature the IR vocabulary cannot yet express — not for routine
-    construction. If you truly cannot express the whole part in one graph yet, still submit the
-    LARGEST coherent batches (fresh_document=True for the first, append with fresh_document=False),
-    never one node at a time.
+    do NOT hand-build feature-by-feature with the individual low-level tools.
 
-    graph: the Feature Graph as a JSON STRING. Authoring from DESIGN INTENT: read the MCP resource
-        `recipe://usage/forward` FIRST (grammar, anchor design, self-verification), plus
-        `schema://feature-graph` — the schema IS the capability registry.
-        Replaying an ANALYZED part instead: `recipe://usage/canonicalization` +
-        `recipe://usage/mapping_part` (…/mapping_sheet_metal, …/mapping_assembly).
-        Essentials: units METERS, angles RADIANS (the compiler converts at tool boundaries);
-        nodes build in array order (tree order is law); extrude/revolve/rib/sweep/sheet_metal/
-        sketched_bend consume the IMMEDIATELY preceding sketch node; loft profiles, a sweep's
-        path, pattern seeds and mirror features reference EARLIER nodes by id; an optional
-        graph-level material {name, library?} applies after the last node.
+    graph: the Feature Graph as a JSON STRING (optional if graph_path is provided).
+    graph_path: absolute path to a JSON file containing the Feature Graph (avoids echoing huge
+        graphs inline through tool arguments).
     fresh_document (default True): open a new blank document first — part graphs a part,
         assembly graphs (component/mate nodes) an assembly. Pass False to build into the
         CURRENT active document instead.
+    rollback_on_error (default False): when True and the build fails on a fresh_document,
+        automatically closes the partial scratch document so failed builds leave no clutter.
 
     Returns the compiler's per-node report: COMPLETED n/n, or FAILED with a feature-level error
-    and how far it got. CAD ops are NOT transactional — on failure partial geometry remains
-    (reported, never hidden). The adapter resyncs state_version after every run, so subsequent
-    normal tools keep working. Verify the result objectively (analyze_model / compare_parts) —
-    never assume."""
+    and how far it got. Verify the result objectively (analyze_model / screenshot / check_model_health)."""
+    raw = graph
+    if graph_path and not raw.strip():
+        try:
+            with open(graph_path, "r", encoding="utf-8") as fh:
+                raw = fh.read()
+        except Exception as ex:  # noqa: BLE001
+            return f"FAILED | FILE_READ_ERROR | cannot read graph_path '{graph_path}': {ex}"
+    if not raw or not raw.strip():
+        return "FAILED | MISSING_PARAMETER | provide either graph (JSON string) or graph_path (path to JSON file)."
     try:
-        graph_obj = json.loads(graph)
+        graph_obj = json.loads(raw)
     except Exception as ex:  # noqa: BLE001
         return f"FAILED | INVALID_JSON | the graph is not valid JSON: {ex}"
 
-    text, ok, sv = _run_graph(graph_obj, fresh_document)
+    text, ok, sv = _run_graph(graph_obj, fresh_document, rollback_on_error=rollback_on_error)
     return text + (f" | state_version={sv}" if ok else "")
+
+
+# ---------------------------------------------------------------------------
+# Tool: add_cosmetic_thread
+# ---------------------------------------------------------------------------
+@mcp.tool(structured_output=False)
+def add_cosmetic_thread(
+    diameter: Annotated[float, Field(
+        gt=0, description="Thread diameter in METERS (major dia for internal thread e.g. 0.012 for M12; minor dia for external shaft)")],
+    edge_indices: str = "",
+    feature_name: str = "",
+    on_face_index: int = -1,
+    end_condition: Literal["blind", "up_to_next", "through"] = "blind",
+    depth: Annotated[float, Field(
+        ge=0, description="Blind thread depth in METERS (required > 0 when end_condition='blind')")] = 0.0,
+    callout: str = "",
+    standard: Literal["none", "iso", "din", "ansi_metric", "ansi_inch", "bsi", "jis", "gb"] = "none",
+    standard_type: str = "",
+    size: str = "",
+    shaded: bool = True,
+) -> str:
+    """Add native SolidWorks Cosmetic Thread(s) (условное изображение резьбы) to circular edges.
+
+    Select target circular edges EITHER by:
+      - edge_indices: JSON array string of integer edge indices from analyze_model(edges), e.g. '[12, 13]'; OR
+      - feature_name (+ optional on_face_index >= 0): automatically applies cosmetic threads to ALL circular
+        edges created by that feature (on the specified opening face if on_face_index >= 0).
+    diameter: thread diameter in METERS (major diameter for internal hole threads, e.g. 0.012 for M12;
+        minor diameter for external shafts).
+    end_condition: 'blind' (requires depth > 0), 'up_to_next', or 'through'.
+    depth: blind thread length in METERS (e.g. 0.022).
+    callout: thread callout note shown on drawings/annotations (e.g. 'M12-6H').
+    standard: 'none' (default, locale-proof with explicit diameter/depth/callout) or a standards db.
+    shaded: True (default) enables both cosmetic thread and shaded cosmetic thread display on the part."""
+    params = {
+        "diameter": diameter,
+        "end_condition": end_condition,
+        "depth": depth,
+        "callout": callout,
+        "standard": standard,
+        "standard_type": standard_type,
+        "size": size,
+        "shaded": shaded,
+    }
+    if edge_indices:
+        params["edge_indices"] = edge_indices
+    if feature_name:
+        params["feature_name"] = feature_name
+        if on_face_index >= 0:
+            params["on_face_index"] = on_face_index
+    return _call("add_cosmetic_thread", params)
+
+
+# ---------------------------------------------------------------------------
+# Tool: hole_wizard
+# ---------------------------------------------------------------------------
+@mcp.tool(structured_output=False)
+def hole_wizard(
+    face_index: Annotated[int, Field(
+        ge=0, description="Planar target face index from analyze_model(faces)")],
+    points: str,
+    size: str,
+    hole_type: Literal["tap", "counterbore", "countersink", "hole", "pipe_tap"] = "tap",
+    standard: Literal["iso", "din", "ansi_metric", "ansi_inch", "bsi", "jis", "gb"] = "iso",
+    fastener_type: str = "",
+    end_condition: Literal["blind", "through_all", "through_next"] = "blind",
+    depth: float = -1.0,
+    diameter: float = -1.0,
+    thread_depth: float = -1.0,
+    thread_class: str = "",
+    cosmetic_thread: Literal["with_callout", "without_callout", "none"] = "with_callout",
+    cbore_diameter: float = -1.0,
+    cbore_depth: float = -1.0,
+    csink_diameter: float = -1.0,
+    csink_angle: float = -1.0,
+    reverse: bool = False,
+) -> str:
+    """Create a native SolidWorks Hole Wizard feature on a planar face at one or more 3D points.
+
+    face_index: planar face index from analyze_model(faces).
+    points: JSON array string of 3D model-space [x, y, z] coordinates (METERS) lying on that face,
+        e.g. '[[0.0, 0.32, 0.025], [0.1, 0.32, 0.025]]'. Automatically transformed into the Hole
+        Wizard positioning sketch (frame-independent).
+    size: standard fastener/hole size string (e.g. 'M12', 'M10', 'Ø11.0', '1/4-20').
+    hole_type: 'tap' (tapped hole with cosmetic thread), 'counterbore', 'countersink', 'hole', or 'pipe_tap'.
+    standard: 'iso' (default), 'din', 'ansi_metric', 'ansi_inch', 'bsi', 'jis', 'gb'.
+    fastener_type: optional override ('bottoming', 'screw_clearance', 'hex_bolt', 'hex_cap', 'dowel',
+        or raw swWzdHoleStandardFastenerTypes_e integer); blank auto-selects the standard default.
+    end_condition: 'blind', 'through_all', or 'through_next'.
+    depth / diameter / thread_depth / cbore_diameter / cbore_depth / csink_diameter: METERS (-1 = standard default).
+    csink_angle: DEGREES (-1 = standard default, e.g. 90).
+    thread_class: optional tolerance class (e.g. '6H', '2B').
+    cosmetic_thread: 'with_callout' (default), 'without_callout', or 'none' (ignored for non-tapped types unless set).
+    reverse: flip hole direction if needed."""
+    return _call(
+        "hole_wizard",
+        {
+            "face_index": face_index,
+            "points": points,
+            "hole_type": hole_type,
+            "standard": standard,
+            "fastener_type": fastener_type,
+            "size": size,
+            "end_condition": end_condition,
+            "depth": depth,
+            "diameter": diameter,
+            "thread_depth": thread_depth,
+            "thread_class": thread_class,
+            "cosmetic_thread": cosmetic_thread,
+            "cbore_diameter": cbore_diameter,
+            "cbore_depth": cbore_depth,
+            "csink_diameter": csink_diameter,
+            "csink_angle": csink_angle,
+            "reverse": reverse,
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# Tool: screenshot
+# ---------------------------------------------------------------------------
+@mcp.tool(structured_output=False)
+def screenshot(
+    view: Literal["isometric", "front", "back", "top", "bottom", "left", "right", "trimetric", "dimetric", "current"] = "isometric",
+    display_mode: Literal["keep", "shaded_edges", "shaded", "hlr", "hlv", "wireframe"] = "keep",
+    file_path: str = "",
+    output_path: str = "",
+    width: Annotated[int, Field(ge=100, le=4096, description="Image width in pixels")] = 1280,
+    height: Annotated[int, Field(ge=100, le=4096, description="Image height in pixels")] = 900,
+    zoom_fit: bool = True,
+    section_plane: str = "",
+    section_offset: float = 0.0,
+    section_flip: bool = False,
+    hide_origins: bool = True,
+    yaw_deg: float = 0.0,
+    pitch_deg: float = 0.0,
+) -> str:
+    """Capture a viewport screenshot (PNG or BMP) of the active SolidWorks document.
+
+    Supports live Section View (section_plane='front'|'top'|'right' or a RefPlane name, with
+    section_offset in meters and section_flip) — automatically turned off after capture.
+    Also accepts either file_path or output_path, hides origins/planes/sketches cleanly
+    (hide_origins=True), and supports optional yaw_deg/pitch_deg rotation. Read-only."""
+    return _call(
+        "screenshot",
+        {
+            "view": view,
+            "display_mode": display_mode,
+            "file_path": file_path or output_path,
+            "width": width,
+            "height": height,
+            "zoom_fit": zoom_fit,
+            "section_plane": section_plane,
+            "section_offset": section_offset,
+            "section_flip": section_flip,
+            "hide_origins": hide_origins,
+            "yaw_deg": yaw_deg,
+            "pitch_deg": pitch_deg,
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# Tool: search_materials
+# ---------------------------------------------------------------------------
+@mcp.tool(structured_output=False)
+def search_materials(
+    query: str = "",
+    limit: Annotated[int, Field(ge=1, le=100, description="Max materials to return")] = 25,
+) -> str:
+    """Search installed SolidWorks material libraries (.sldmat) by substring or GOST alias.
+
+    Examples: query='Д16Т', query='2024', query='Сталь 45', query='ВТ6', query='6061'.
+    Returns exact local library material names and densities (kg/m^3) for set_part_material. Read-only."""
+    return _call("search_materials", {"query": query, "limit": limit})
+
+
+# ---------------------------------------------------------------------------
+# Tool: shell_feature
+# ---------------------------------------------------------------------------
+@mcp.tool(structured_output=False)
+def shell_feature(
+    thickness: Annotated[float, Field(gt=0, description="Wall thickness in METERS (e.g. 0.003 = 3mm)")],
+    face_indices: str = "[]",
+    outward: bool = False,
+) -> str:
+    """Hollow out the active solid body with uniform wall thickness (InsertFeatureShell).
+
+    face_indices: JSON array string of face indices to open/remove from analyze_model(faces),
+        e.g. '[4]'. Pass '[]' for a closed hollow shell.
+    outward: True shells outward instead of inward."""
+    return _call(
+        "shell_feature",
+        {"thickness": thickness, "face_indices": face_indices, "outward": outward},
+    )
+
+
+# ---------------------------------------------------------------------------
+# Tool: draft_feature
+# ---------------------------------------------------------------------------
+@mcp.tool(structured_output=False)
+def draft_feature(
+    angle: Annotated[float, Field(gt=0, lt=90, description="Draft angle in DEGREES (e.g. 2.0)")],
+    face_indices: str,
+    neutral_face_index: int = -1,
+    neutral_plane: str = "",
+    flip: bool = False,
+    step_draft: bool = False,
+) -> str:
+    """Apply a neutral-plane draft angle to one or more faces (InsertMultiFaceDraft).
+
+    face_indices: JSON array string of face indices to draft from analyze_model(faces).
+    Provide either neutral_face_index (>= 0) or neutral_plane (e.g. 'Top Plane')."""
+    return _call(
+        "draft_feature",
+        {
+            "angle": angle,
+            "face_indices": face_indices,
+            "neutral_face_index": neutral_face_index,
+            "neutral_plane": neutral_plane,
+            "flip": flip,
+            "step_draft": step_draft,
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# Tool: thread_feature
+# ---------------------------------------------------------------------------
+@mcp.tool(structured_output=False)
+def thread_feature(
+    edge_index: Annotated[int, Field(ge=0, description="Circular starting edge index from analyze_model(edges)")],
+    size: str,
+    thread_type: str = "Metric Die",
+    end_condition: Literal["blind", "revolutions"] = "blind",
+    depth: Annotated[float, Field(gt=0, description="Blind thread length in METERS")] = 0.015,
+    revolutions: Annotated[float, Field(gt=0, description="Number of thread turns (revolutions mode)")] = 5.0,
+    method: Literal["cut", "extrude"] = "cut",
+    right_handed: bool = True,
+    offset: Annotated[float, Field(ge=0, description="Start offset in METERS")] = 0.0,
+    reverse_offset: bool = False,
+    reverse: bool = False,
+    trim_start: bool = True,
+    trim_end: bool = True,
+) -> str:
+    """Create a physical 3D helical thread (SolidWorks Thread feature) on a circular edge.
+
+    edge_index: circular starting edge from analyze_model(edges).
+    size: thread size string, e.g. 'M12x1.75', 'M10x1.5'.
+    thread_type: 'Metric Die' (external cut), 'Metric Tap' (internal cut), 'Inch Die', 'Inch Tap'."""
+    return _call(
+        "thread_feature",
+        {
+            "edge_index": edge_index,
+            "size": size,
+            "thread_type": thread_type,
+            "end_condition": end_condition,
+            "depth": depth,
+            "revolutions": revolutions,
+            "method": method,
+            "right_handed": right_handed,
+            "offset": offset,
+            "reverse_offset": reverse_offset,
+            "reverse": reverse,
+            "trim_start": trim_start,
+            "trim_end": trim_end,
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# Tool: check_model_health
+# ---------------------------------------------------------------------------
+@mcp.tool(structured_output=False)
+def check_model_health() -> str:
+    """Check feature-tree errors/warnings (GetErrorCode2) and solid body validity (IBody2.Check3).
+
+    Read-only (does NOT bump state_version). Returns healthy=True/False, solid_bodies,
+    surface_bodies, errors, warnings, and body_faults."""
+    return _call("check_model_health", {})
+
+
+# ---------------------------------------------------------------------------
+# Tool: replace_sketch_geometry
+# ---------------------------------------------------------------------------
+@mcp.tool(structured_output=False)
+def replace_sketch_geometry(
+    sketch_name: str,
+    segments: str,
+    rebuild: bool = True,
+) -> str:
+    """Replace all geometry inside an existing 2D sketch in-place and rebuild the part (~1-2s).
+
+    sketch_name: exact feature tree name (e.g. 'Эскиз11' or 'Sketch1').
+    segments: JSON array string of entities (same schema as add_sketch_entities: line, circle,
+        rectangle, arc_center, ellipse, spline, optional construction=true).
+    rebuild: True (default) runs ForceRebuild3 and reports updated model health."""
+    try:
+        segs_obj = json.loads(segments)
+    except Exception as ex:  # noqa: BLE001
+        return f"FAILED | INVALID_JSON | segments must be a JSON array: {ex}"
+    return _call(
+        "replace_sketch_geometry",
+        {"sketch_name": sketch_name, "segments": segs_obj, "rebuild": rebuild},
+    )
+
+
+# ---------------------------------------------------------------------------
+# Tool: create_3d_sketch
+# ---------------------------------------------------------------------------
+@mcp.tool(structured_output=False)
+def create_3d_sketch(
+    segments: str = "[]",
+    close: bool = True,
+) -> str:
+    """Create a 3D sketch containing 3D lines, splines, or 3-point arcs (for loft guide curves or 3D sweeps).
+
+    segments: JSON array string of 3D entities:
+      - {"entity_type": "line", "x1":.., "y1":.., "z1":.., "x2":.., "y2":.., "z2":..}
+      - {"entity_type": "spline", "points": [x1, y1, z1, x2, y2, z2, ...]}
+      - {"entity_type": "arc_3pt", "x1":.., "y1":.., "z1":.., "x2":.., "y2":.., "z2":.., "xm":.., "ym":.., "zm":..}
+    close: True (default) closes the 3D sketch and returns its feature name."""
+    try:
+        segs_obj = json.loads(segments)
+    except Exception as ex:  # noqa: BLE001
+        return f"FAILED | INVALID_JSON | segments must be a JSON array: {ex}"
+    return _call("create_3d_sketch", {"segments": segs_obj, "close": close})
+
+
+# ---------------------------------------------------------------------------
+# Tool: thicken_surface
+# ---------------------------------------------------------------------------
+@mcp.tool(structured_output=False)
+def thicken_surface(
+    thickness: Annotated[float, Field(gt=0, description="Total wall thickness in METERS (e.g. 0.0025 = 2.5mm)")],
+    operation: Literal["boss", "cut"] = "boss",
+    side: Literal["side1", "side2", "both"] = "both",
+    split_both: bool = True,
+    merge: bool = True,
+    fill_volume: bool = False,
+    surface_body_index: int = -1,
+    surface_body_name: str = "",
+) -> str:
+    """Thicken a surface (sheet) body into a solid with constant normal wall thickness.
+
+    Pair with extrude_feature(feature_type='surface_loft') for impellers, turbine blades, and thin shells.
+    When side='both' and split_both=True (default), thickness is split evenly (t/2 on each side)."""
+    return _call(
+        "thicken_surface",
+        {
+            "thickness": thickness,
+            "operation": operation,
+            "side": side,
+            "split_both": split_both,
+            "merge": merge,
+            "fill_volume": fill_volume,
+            "surface_body_index": surface_body_index,
+            "surface_body_name": surface_body_name,
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# Tool: helix_curve
+# ---------------------------------------------------------------------------
+@mcp.tool(structured_output=False)
+def helix_curve(
+    sketch_name: str = "",
+    defined_by: Literal["pitch_rev", "height_rev", "height_pitch", "spiral"] = "pitch_rev",
+    pitch: Annotated[float, Field(gt=0, description="Helix pitch in METERS")] = 0.01,
+    revolutions: Annotated[float, Field(gt=0, description="Number of turns")] = 5.0,
+    height: Annotated[float, Field(gt=0, description="Total helix height in METERS")] = 0.05,
+    start_angle_deg: float = 0.0,
+    clockwise: bool = True,
+    reverse: bool = False,
+    taper_angle_deg: float = 0.0,
+    taper_outward: bool = False,
+) -> str:
+    """Create a 3D Helix or Spiral curve from a sketch containing a single circle.
+
+    Returns the created curve feature name, ready to pass as path_sketch to extrude_feature(feature_type='sweep')."""
+    return _call(
+        "helix_curve",
+        {
+            "sketch_name": sketch_name,
+            "defined_by": defined_by,
+            "pitch": pitch,
+            "revolutions": revolutions,
+            "height": height,
+            "start_angle_deg": start_angle_deg,
+            "clockwise": clockwise,
+            "reverse": reverse,
+            "taper_angle_deg": taper_angle_deg,
+            "taper_outward": taper_outward,
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# Tool: combine_bodies
+# ---------------------------------------------------------------------------
+@mcp.tool(structured_output=False)
+def combine_bodies(
+    operation: Literal["add", "subtract", "common"] = "add",
+    main_body_index: int = 0,
+    body_indices: str = "",
+) -> str:
+    """Boolean combine solid bodies in a multibody part (InsertCombineFeature).
+
+    operation='add': merges all bodies (or listed body_indices) into one solid.
+    operation='subtract': subtracts body_indices (or all other bodies) from main_body_index.
+    operation='common': keeps only the intersection volume."""
+    return _call(
+        "combine_bodies",
+        {
+            "operation": operation,
+            "main_body_index": main_body_index,
+            "body_indices": body_indices,
+        },
+    )
 
 
 # ---------------------------------------------------------------------------

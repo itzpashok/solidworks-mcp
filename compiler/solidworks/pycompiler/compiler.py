@@ -12,8 +12,9 @@ from . import lowering
 from .errors import FeatureError
 from .ir_schema import validate
 from .resolver import (resolve_center_on_face, resolve_component_entity_by_anchor,
-                       resolve_edges_by_anchor, resolve_face_by_anchor, resolve_face_on_plane,
-                       resolve_top_face)
+                       resolve_cylinder_face_by_anchor, resolve_edges_by_anchor,
+                       resolve_edges_by_filter, resolve_face_by_anchor,
+                       resolve_face_on_plane, resolve_top_face)
 
 
 class CompileResult(object):
@@ -94,6 +95,10 @@ def compile_and_run(port, graph):
                 params = _fill_placeholders(op, last_resp, node_features, nid, ntype)
                 if frame_fn is not None and op.tool == "add_sketch_entity":
                     params = _transform_entity_params(params, frame_fn, frame_mirror)
+                elif frame_fn is not None and op.tool == "add_sketch_entities":
+                    segs = [_transform_entity_params(dict(s), frame_fn, frame_mirror)
+                            for s in (params.get("segments") or [])]
+                    params = dict(params, segments=segs)
                 resp = port.execute(op.tool, params, sv)
                 result.exec_calls += 1
                 sv = _advance(resp, sv, nid, ntype, op)
@@ -223,19 +228,62 @@ def _plan_node(port, node, state_version, node_features):
     if ntype == "linear_pattern":
         return lowering.lower_linear_pattern(node)
     if ntype == "circular_pattern":
+        axis_face = (node.get("axis") or {}).get("face")
+        if axis_face is not None:
+            fi, _info = resolve_cylinder_face_by_anchor(port, state_version, axis_face["near"],
+                                                        node_id=node.get("id"))
+            return lowering.lower_circular_pattern(node, axis_face_index=fi)
         return lowering.lower_circular_pattern(node)
     if ntype == "hole":
         face_index, info = resolve_top_face(port, state_version, node_id=node.get("id"))
         center2d = resolve_center_on_face(info)
         return lowering.lower_hole(node, face_index, center2d)
     if ntype == "fillet":
-        edge_indices, _info = resolve_edges_by_anchor(port, state_version, node["edges"],
-                                                      node_id=node.get("id"))
+        if node.get("edge_filter") is not None:
+            edge_indices, _info = resolve_edges_by_filter(port, state_version, node["edge_filter"],
+                                                          node_id=node.get("id"))
+        else:
+            edge_indices, _info = resolve_edges_by_anchor(port, state_version, node["edges"],
+                                                          node_id=node.get("id"))
         return lowering.lower_fillet(node, edge_indices)
     if ntype == "chamfer":
+        if node.get("edge_filter") is not None:
+            edge_indices, _info = resolve_edges_by_filter(port, state_version, node["edge_filter"],
+                                                          node_id=node.get("id"))
+        else:
+            edge_indices, _info = resolve_edges_by_anchor(port, state_version, node["edges"],
+                                                          node_id=node.get("id"))
+        return lowering.lower_chamfer(node, edge_indices)
+    if ntype == "cosmetic_thread":
         edge_indices, _info = resolve_edges_by_anchor(port, state_version, node["edges"],
                                                       node_id=node.get("id"))
-        return lowering.lower_chamfer(node, edge_indices)
+        return lowering.lower_cosmetic_thread(node, edge_indices)
+    if ntype == "hole_wizard":
+        near = ((node.get("ref") or {}).get("face") or {}).get("near")
+        face_index, _info = resolve_face_by_anchor(port, state_version, near,
+                                                   node_id=node.get("id"))
+        return lowering.lower_hole_wizard(node, face_index)
+    if ntype == "shell":
+        face_indices = []
+        for fa in (node.get("faces") or []):
+            fi, _info = resolve_face_by_anchor(port, state_version, fa["near"], node_id=node.get("id"))
+            face_indices.append(fi)
+        return lowering.lower_shell(node, face_indices)
+    if ntype == "draft":
+        neutral = node["neutral"]
+        neutral_fi = None
+        if neutral.get("face") is not None:
+            neutral_fi, _info = resolve_face_by_anchor(port, state_version, neutral["face"]["near"],
+                                                       node_id=node.get("id"))
+        face_indices = []
+        for fa in node["faces"]:
+            fi, _info = resolve_face_by_anchor(port, state_version, fa["near"], node_id=node.get("id"))
+            face_indices.append(fi)
+        return lowering.lower_draft(node, face_indices, neutral_face_index=neutral_fi)
+    if ntype == "thread":
+        edge_indices, _info = resolve_edges_by_anchor(port, state_version, [node["edge"]],
+                                                      node_id=node.get("id"))
+        return lowering.lower_thread(node, edge_indices[0])
     if ntype == "sheet_metal":
         return lowering.lower_sheet_metal(node)
     if ntype == "sketched_bend":
@@ -277,19 +325,33 @@ def _plan_node(port, node, state_version, node_features):
                                                              side["anchor"], node_id=node.get("id"))
             sides.append((comp_name, kind, index))
         return lowering.lower_mate(node, sides)
-    if ntype == "loft":
-        # The profile sketches ran earlier (loft comes after them in tree order), so each one's
-        # runtime name is already recorded in node_features. Resolve them now; the loft selects
-        # by name (localization/numbering-proof).
+    if ntype in ("loft", "surface_loft"):
         names = []
         for pid in node["profiles"]:
             nm = node_features.get(pid)
             if not nm:
-                raise FeatureError("loft profile '%s' has no recorded runtime sketch name "
-                                   "(it must be an earlier sketch node)" % pid,
+                raise FeatureError("%s profile '%s' has no recorded runtime sketch name "
+                                   "(it must be an earlier sketch node)" % (ntype, pid),
                                    code="NODE_FEATURE_UNAVAILABLE", node_id=node.get("id"))
             names.append(nm)
-        return lowering.lower_loft(node, names)
+        guide_names = []
+        for gid in (node.get("guide_curves") or []):
+            gnm = node_features.get(gid)
+            if not gnm:
+                raise FeatureError("%s guide_curve '%s' has no recorded runtime name" % (ntype, gid),
+                                   code="NODE_FEATURE_UNAVAILABLE", node_id=node.get("id"))
+            guide_names.append(gnm)
+        return lowering.lower_loft(node, names, guide_names=guide_names or None)
+    if ntype == "sketch_3d":
+        return lowering.lower_sketch_3d(node)
+    if ntype == "thicken":
+        return lowering.lower_thicken(node)
+    if ntype == "helix":
+        sk_id = node.get("sketch")
+        sk_name = node_features.get(sk_id) if sk_id else None
+        return lowering.lower_helix(node, sketch_name=sk_name)
+    if ntype == "combine":
+        return lowering.lower_combine(node)
     raise FeatureError("unknown node type '%s'" % ntype, code="UNKNOWN_NODE_TYPE", node_id=node.get("id"))
 
 

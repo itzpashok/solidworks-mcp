@@ -271,12 +271,39 @@ namespace SolidworksExecution.Services
                         direction = (short)(ccwSweep <= Math.PI ? 1 : -1);
                     }
                     // Endpoints passed VERBATIM (shared exactly with neighbours — the closed contour is
-                    // preserved). The caller's AddToDB bracket keeps SW inference off the exact radius.
-                    var arc = modelDoc.SketchManager.CreateArc(
-                        cx.Value, cy.Value, 0,
-                        x1.Value, y1.Value, 0,
-                        x2.Value, y2.Value, 0,
-                        direction);
+                    // preserved). SolidWorks CreateArc rejects endpoints whose radii to (cx,cy) differ
+                    // by > ~1e-8 (common with 6-decimal JSON coords), so when radii differ slightly or
+                    // CreateArc returns null, fall back to Create3PointArc using the exact midpoint on
+                    // the requested sweep direction — preserving exact shared endpoints and radius.
+                    double dx1 = x1.Value - cx.Value, dy1 = y1.Value - cy.Value;
+                    double dx2 = x2.Value - cx.Value, dy2 = y2.Value - cy.Value;
+                    double r1 = Math.Sqrt(dx1 * dx1 + dy1 * dy1);
+                    double r2 = Math.Sqrt(dx2 * dx2 + dy2 * dy2);
+                    ISketchSegment arc = null;
+                    if (Math.Abs(r1 - r2) <= 1e-8)
+                    {
+                        arc = modelDoc.SketchManager.CreateArc(
+                            cx.Value, cy.Value, 0,
+                            x1.Value, y1.Value, 0,
+                            x2.Value, y2.Value, 0,
+                            direction);
+                    }
+                    if (arc == null && r1 > 1e-9 && r2 > 1e-9)
+                    {
+                        double a1 = Math.Atan2(dy1, dx1);
+                        double a2 = Math.Atan2(dy2, dx2);
+                        double sweep = direction > 0 ? (a2 - a1) : (a1 - a2);
+                        while (sweep <= 0) sweep += 2.0 * Math.PI;
+                        while (sweep > 2.0 * Math.PI) sweep -= 2.0 * Math.PI;
+                        double midAngle = direction > 0 ? (a1 + sweep / 2.0) : (a1 - sweep / 2.0);
+                        double rMid = 0.5 * (r1 + r2);
+                        double xm = cx.Value + rMid * Math.Cos(midAngle);
+                        double ym = cy.Value + rMid * Math.Sin(midAngle);
+                        arc = modelDoc.SketchManager.Create3PointArc(
+                            x1.Value, y1.Value, 0,
+                            x2.Value, y2.Value, 0,
+                            xm, ym, 0) as ISketchSegment;
+                    }
                     createdSeg = arc;
                     created = arc != null;
                     break;
@@ -968,6 +995,316 @@ namespace SolidworksExecution.Services
                 modelDoc.ClearSelection2(true);
             }
             modelDoc.GraphicsRedraw2();
+        }
+
+        // =========================================================================
+        // Tool: replace_sketch_geometry (in-place sketch update + fast rebuild)
+        // =========================================================================
+        public ExecutionResponse ReplaceSketchGeometry(ToolRequest request)
+        {
+            if (_guard.IsDuplicate(request.OperationId))
+                return _guard.GetDuplicate(request.OperationId);
+
+            if (!_guard.IsStateVersionValid(request.StateVersion))
+                return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                    "INVALID_STATE_VERSION", "Incoming state_version does not match current state.");
+
+            if (!EnsureConnected())
+                return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                    "COM_ATTACH_FAILED", "SolidWorks process not found or COM not registered.");
+
+            try
+            {
+                var p = request.Params as JObject;
+                string sketchName = p?.Value<string>("sketch_name");
+                if (string.IsNullOrEmpty(sketchName))
+                    return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                        "MISSING_PARAMETER", "sketch_name is required (e.g. 'Эскиз11' or 'Sketch1').");
+
+                JArray segsTok = p?["segments"] as JArray;
+                if (segsTok == null && p?["segments"]?.Type == JTokenType.String)
+                    segsTok = JArray.Parse(p.Value<string>("segments"));
+                if (segsTok == null || segsTok.Count == 0)
+                    return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                        "MISSING_PARAMETER", "segments (non-empty JSON array of sketch entities) is required.");
+
+                bool rebuild = p?.Value<bool?>("rebuild") ?? true;
+
+                var modelDoc = _solidWorks.IActiveDoc2 as IModelDoc2;
+                if (modelDoc == null)
+                    return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                        "NO_ACTIVE_DOCUMENT", "No active document found in SolidWorks.");
+
+                if (modelDoc.SketchManager.ActiveSketch != null)
+                    modelDoc.SketchManager.InsertSketch(true);
+
+                modelDoc.ClearSelection2(true);
+                if (!modelDoc.Extension.SelectByID2(sketchName, "SKETCH", 0, 0, 0, false, 0, null, 0))
+                    return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                        "SKETCH_NOT_FOUND", $"Sketch '{sketchName}' not found.");
+
+                modelDoc.EditSketch();
+                var activeSketch = modelDoc.SketchManager.ActiveSketch;
+                if (activeSketch == null)
+                    return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                        "SKETCH_EDIT_FAILED", $"Failed to enter edit mode for sketch '{sketchName}'.");
+
+                // Delete all existing segments in this sketch cleanly
+                int deleted = 0;
+                var existing = activeSketch.GetSketchSegments() as object[];
+                if (existing != null && existing.Length > 0)
+                {
+                    modelDoc.ClearSelection2(true);
+                    bool first = true;
+                    foreach (var obj in existing)
+                    {
+                        var seg = obj as ISketchSegment;
+                        if (seg == null) continue;
+                        if (seg.Select4(!first, null))
+                        {
+                            first = false;
+                            deleted++;
+                        }
+                    }
+                    if (!first)
+                        modelDoc.EditDelete();
+                }
+
+                // Also clean up any orphan sketch points left behind
+                var pts = activeSketch.GetSketchPoints2() as object[];
+                if (pts != null && pts.Length > 0)
+                {
+                    modelDoc.ClearSelection2(true);
+                    bool first = true;
+                    foreach (var obj in pts)
+                    {
+                        var sp = obj as ISketchPoint;
+                        if (sp == null) continue;
+                        if (sp.Select4(!first, null)) first = false;
+                    }
+                    if (!first)
+                        modelDoc.EditDelete();
+                }
+
+                // Recreate segments in a single AddToDB bracket
+                int created = 0;
+                bool prevAddToDb = modelDoc.SketchManager.AddToDB;
+                modelDoc.SketchManager.AddToDB = true;
+                try
+                {
+                    for (int i = 0; i < segsTok.Count; i++)
+                    {
+                        var sp = segsTok[i] as JObject;
+                        string et = sp?.Value<string>("entity_type");
+                        if (sp == null || string.IsNullOrEmpty(et))
+                            return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                                "MISSING_PARAMETER", $"segments[{i}] must be an object with entity_type.");
+
+                        ISketchSegment outSeg; object[] outSegs;
+                        string err = CreateSketchEntityCore(modelDoc, sp, et, sketchName, out outSeg, out outSegs);
+                        if (err != null)
+                        {
+                            var parts = err.Split(new[] { '|' }, 2);
+                            return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                                parts[0], $"segments[{i}] ({et}): {(parts.Length > 1 ? parts[1] : err)}");
+                        }
+                        created++;
+                    }
+                }
+                finally
+                {
+                    modelDoc.SketchManager.AddToDB = prevAddToDb;
+                }
+
+                // Exit sketch and rebuild part
+                modelDoc.SketchManager.InsertSketch(true);
+                if (rebuild)
+                    modelDoc.ForceRebuild3(false);
+                modelDoc.GraphicsRedraw2();
+
+                var health = ComputeModelHealth(modelDoc);
+                var resultGeo = new Dictionary<string, object>
+                {
+                    ["sketch_name"] = sketchName,
+                    ["deleted"] = deleted,
+                    ["created"] = created,
+                    ["healthy"] = health.Value<bool>("healthy"),
+                    ["error_count"] = health.Value<int>("error_count")
+                };
+
+                var response = new ExecutionResponse
+                {
+                    OperationId = request.OperationId,
+                    Status = "COMPLETED",
+                    Verified = true,
+                    StateVersion = _guard.GetCurrentStateVersion() + 1,
+                    CadState = new CadState
+                    {
+                        StateVersion = _guard.GetCurrentStateVersion() + 1,
+                        ActiveDocument = modelDoc.GetTitle(),
+                        DocumentType = "PART",
+                        ActiveSketch = null,
+                        Features = new List<string> { sketchName, $"deleted={deleted}", $"created={created}", $"healthy={health.Value<bool>("healthy")}" },
+                        Dimensions = new List<string>()
+                    },
+                    ResultGeometry = resultGeo,
+                    Error = null
+                };
+                _guard.RegisterCompleted(request.OperationId, response);
+                return response;
+            }
+            catch (COMException ex)
+            {
+                return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(), "COM_ERROR", ex.Message);
+            }
+            catch (Exception ex)
+            {
+                return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(), "REPLACE_SKETCH_ERROR", ex.Message);
+            }
+        }
+
+        // =========================================================================
+        // Tool: create_3d_sketch (3D lines, splines, 3pt arcs for guide curves & sweeps)
+        // =========================================================================
+        public ExecutionResponse Create3DSketch(ToolRequest request)
+        {
+            if (_guard.IsDuplicate(request.OperationId))
+                return _guard.GetDuplicate(request.OperationId);
+
+            if (!_guard.IsStateVersionValid(request.StateVersion))
+                return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                    "INVALID_STATE_VERSION", "Incoming state_version does not match current state.");
+
+            if (!EnsureConnected())
+                return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                    "COM_ATTACH_FAILED", "SolidWorks process not found or COM not registered.");
+
+            try
+            {
+                var p = request.Params as JObject;
+                bool close = p?.Value<bool?>("close") ?? true;
+
+                JArray segsTok = p?["segments"] as JArray;
+                if (segsTok == null && p?["segments"]?.Type == JTokenType.String)
+                {
+                    string s = p.Value<string>("segments");
+                    if (!string.IsNullOrWhiteSpace(s) && s.Trim() != "[]")
+                        segsTok = JArray.Parse(s);
+                }
+
+                var modelDoc = _solidWorks.IActiveDoc2 as IModelDoc2;
+                if (modelDoc == null)
+                    return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                        "NO_ACTIVE_DOCUMENT", "No active document found in SolidWorks.");
+
+                if (modelDoc.SketchManager.ActiveSketch != null)
+                    modelDoc.SketchManager.InsertSketch(true);
+
+                modelDoc.ClearSelection2(true);
+                modelDoc.SketchManager.Insert3DSketch(true);
+
+                var activeSketch = modelDoc.SketchManager.ActiveSketch;
+                if (activeSketch == null)
+                    return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                        "SKETCH_3D_FAILED", "Insert3DSketch failed to open a 3D sketch.");
+
+                string sketchName = (activeSketch as IFeature)?.Name ?? "3DSketch";
+                int created = 0;
+
+                if (segsTok != null && segsTok.Count > 0)
+                {
+                    bool prevAddToDb = modelDoc.SketchManager.AddToDB;
+                    modelDoc.SketchManager.AddToDB = true;
+                    try
+                    {
+                        for (int i = 0; i < segsTok.Count; i++)
+                        {
+                            var sp = segsTok[i] as JObject;
+                            string et = (sp?.Value<string>("entity_type") ?? "").ToLowerInvariant();
+                            bool isConst = sp?.Value<bool?>("construction") ?? false;
+                            ISketchSegment createdSeg = null;
+
+                            if (et == "line")
+                            {
+                                double x1 = sp.Value<double>("x1"), y1 = sp.Value<double>("y1"), z1 = sp.Value<double>("z1");
+                                double x2 = sp.Value<double>("x2"), y2 = sp.Value<double>("y2"), z2 = sp.Value<double>("z2");
+                                createdSeg = modelDoc.SketchManager.CreateLine(x1, y1, z1, x2, y2, z2) as ISketchSegment;
+                            }
+                            else if (et == "spline")
+                            {
+                                var rawPts = sp["points"] as JArray;
+                                if (rawPts == null || rawPts.Count < 6 || rawPts.Count % 3 != 0)
+                                    return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                                        "INVALID_PARAMETER", $"3D spline segments[{i}] requires flat [x1,y1,z1, ...] with >= 2 3D points (multiple of 3).");
+                                var pts = new double[rawPts.Count];
+                                for (int j = 0; j < rawPts.Count; j++) pts[j] = rawPts[j].Value<double>();
+                                createdSeg = modelDoc.SketchManager.CreateSpline2(pts, true) as ISketchSegment;
+                            }
+                            else if (et == "arc_3pt")
+                            {
+                                double x1 = sp.Value<double>("x1"), y1 = sp.Value<double>("y1"), z1 = sp.Value<double>("z1");
+                                double x2 = sp.Value<double>("x2"), y2 = sp.Value<double>("y2"), z2 = sp.Value<double>("z2");
+                                double xm = sp.Value<double>("xm"), ym = sp.Value<double>("ym"), zm = sp.Value<double>("zm");
+                                createdSeg = modelDoc.SketchManager.Create3PointArc(x1, y1, z1, x2, y2, z2, xm, ym, zm) as ISketchSegment;
+                            }
+                            else
+                            {
+                                return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                                    "UNSUPPORTED_ENTITY", $"3D sketch segments[{i}] unsupported entity_type '{et}'. Supported: line, spline, arc_3pt.");
+                            }
+
+                            if (createdSeg == null)
+                                return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                                    "ENTITY_FAILED", $"3D sketch failed to create segments[{i}] ({et}).");
+                            if (isConst) createdSeg.ConstructionGeometry = true;
+                            created++;
+                        }
+                    }
+                    finally
+                    {
+                        modelDoc.SketchManager.AddToDB = prevAddToDb;
+                    }
+                }
+
+                if (close)
+                    modelDoc.SketchManager.Insert3DSketch(true);
+
+                modelDoc.GraphicsRedraw2();
+
+                var response = new ExecutionResponse
+                {
+                    OperationId = request.OperationId,
+                    Status = "COMPLETED",
+                    Verified = true,
+                    StateVersion = _guard.GetCurrentStateVersion() + 1,
+                    CadState = new CadState
+                    {
+                        StateVersion = _guard.GetCurrentStateVersion() + 1,
+                        ActiveDocument = modelDoc.GetTitle(),
+                        DocumentType = "PART",
+                        ActiveSketch = close ? null : sketchName,
+                        Features = new List<string> { sketchName },
+                        Dimensions = new List<string>()
+                    },
+                    ResultGeometry = new Dictionary<string, object>
+                    {
+                        ["sketch_name"] = sketchName,
+                        ["segment_count"] = created,
+                        ["closed"] = close
+                    },
+                    Error = null
+                };
+                _guard.RegisterCompleted(request.OperationId, response);
+                return response;
+            }
+            catch (COMException ex)
+            {
+                return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(), "COM_ERROR", ex.Message);
+            }
+            catch (Exception ex)
+            {
+                return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(), "SKETCH_3D_ERROR", ex.Message);
+            }
         }
     }
 }

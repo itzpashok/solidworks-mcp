@@ -228,6 +228,44 @@ def _point_axis_distance(p, origin, axis):
     return _dist3(p, proj)
 
 
+def resolve_cylinder_face_by_anchor(port, state_version, near, node_id=None, tol=_PLANE_TOL):
+    """Resolve a cylindrical/conical face anchor `near` -> (face_index, face_info) for
+    circular_pattern axis selection (supports offset holes/bores off the origin)."""
+    step = "resolve_cylinder_face_by_anchor"
+    data = _analyze_payload(port, state_version, "faces", node_id, step)
+    candidates = []
+    nearest_err = None
+    for f in data.get("faces") or []:
+        if f.get("planar"):
+            continue
+        kind = f.get("kind")
+        if kind == "cylinder":
+            origin = f.get("origin")
+            axis = f.get("axis")
+            radius = f.get("radius")
+            if not (isinstance(origin, list) and isinstance(axis, list) and radius is not None):
+                continue
+            err = abs(_point_axis_distance(near, origin, axis) - float(radius))
+            nearest_err = err if nearest_err is None or err < nearest_err else nearest_err
+            if err <= tol:
+                pt = f.get("point")
+                tie = _dist3(near, pt) if isinstance(pt, list) and len(pt) >= 3 else err
+                candidates.append((tie, int(f.get("i", -1)), f))
+        elif kind == "cone":
+            pt = f.get("point")
+            if isinstance(pt, list) and len(pt) >= 3:
+                d = _dist3(near, pt)
+                if d <= tol * 5:
+                    candidates.append((d, int(f.get("i", -1)), f))
+    if not candidates:
+        raise FeatureError(
+            "no cylindrical face matched anchor %s within %g m (nearest radial error %.6f m)"
+            % (list(near), tol, nearest_err if nearest_err is not None else -1.0),
+            code="REFERENCE_UNRESOLVED", node_id=node_id, step=step)
+    candidates.sort(key=lambda x: x[0])
+    return candidates[0][1], candidates[0][2]
+
+
 def resolve_component_entity_by_anchor(port, state_version, component_name, anchor, node_id=None):
     """A mate side's COMPONENT-LOCAL anchor {kind, near} -> ('face'|'edge', index) on that
     component — index-first selection for add_mate (KNOWN-LIMITATIONS #6).
@@ -387,3 +425,54 @@ def resolve_edges_by_anchor(port, state_version, anchors, node_id=None):
         taken[idx] = k
         resolved.append(idx)
     return resolved, {"edge_indices": resolved}
+
+
+def resolve_edges_by_filter(port, state_version, edge_filter, node_id=None):
+    """Resolve one or more edge indices via server-side geometric filtering on analyze_model(edges).
+
+    edge_filter dict supports:
+      - edge_type: 'circle' | 'line' | 'spline'
+      - radius: float (meters) + optional radius_tol (default 0.0005)
+      - near: [x, y, z] + optional k (int, e.g. 1)
+      - x_min, x_max, y_min, y_max, z_min, z_max (meters)
+      - limit: int
+    """
+    step = "resolve_edges_by_filter"
+    params = {"analysis_type": "edges"}
+    if edge_filter.get("edge_type"):
+        params["edge_type"] = str(edge_filter["edge_type"])
+    if edge_filter.get("radius") is not None:
+        params["radius"] = float(edge_filter["radius"])
+        if edge_filter.get("radius_tol") is not None:
+            params["radius_tol"] = float(edge_filter["radius_tol"])
+    if edge_filter.get("near") is not None:
+        params["near"] = json.dumps([float(c) for c in edge_filter["near"]])
+        if edge_filter.get("k") is not None:
+            params["k"] = int(edge_filter["k"])
+    for bnd in ("x_min", "x_max", "y_min", "y_max", "z_min", "z_max"):
+        if edge_filter.get(bnd) is not None:
+            params[bnd] = float(edge_filter[bnd])
+    if edge_filter.get("limit") is not None:
+        params["limit"] = int(edge_filter["limit"])
+
+    resp = port.execute("analyze_model", params, state_version)
+    if resp.get("status") != "COMPLETED":
+        err = resp.get("error") or {}
+        raise FeatureError(err.get("message") or "analyze_model(edges) failed",
+                           code=err.get("code") or "ANALYZE_FAILED",
+                           node_id=node_id, step=step)
+    feats = ((resp.get("cadState") or {}).get("features") or [])
+    if not feats:
+        raise FeatureError("analyze_model(edges) returned no payload",
+                           code="REFERENCE_UNRESOLVED", node_id=node_id, step=step)
+    try:
+        data = json.loads(feats[0])
+    except Exception as ex:
+        raise FeatureError("malformed analyze_model(edges) JSON: %s" % ex,
+                           code="REFERENCE_UNRESOLVED", node_id=node_id, step=step)
+    edges = data.get("edges") or []
+    indices = [int(e["i"]) for e in edges if isinstance(e, dict) and e.get("i") is not None]
+    if not indices:
+        raise FeatureError("edge_filter %r matched 0 edges" % (edge_filter,),
+                           code="REFERENCE_UNRESOLVED", node_id=node_id, step=step)
+    return indices, {"edge_indices": indices}

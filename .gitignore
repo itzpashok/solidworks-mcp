@@ -4,11 +4,14 @@
 # the project's competitive knowledge base. Public docs are explicitly un-ignored below.
 *.md
 !README.md
+!CHANGELOG.md
 !CONTRIBUTING.md
 !CLA.md
 !master-architecture.md
 !architecture.md
 !recipe-usage.md
+
+.tools/
 
 # CI workflow stays LOCAL-ONLY (project decision 2026-07-19) — private dev artifact,
 # not published to GitHub. File is kept locally; only untracked from the repo.

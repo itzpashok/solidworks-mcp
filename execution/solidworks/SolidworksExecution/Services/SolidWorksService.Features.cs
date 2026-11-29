@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Runtime.InteropServices;
 using Newtonsoft.Json.Linq;
 using SolidWorks.Interop.sldworks;
@@ -33,10 +34,24 @@ namespace SolidworksExecution.Services
                 double? depth = p?.Value<double?>("depth");
 
                 string featureType = (p?.Value<string>("feature_type") ?? "boss").ToLowerInvariant();
-                if (featureType != "boss" && featureType != "cut" && featureType != "revolve" && featureType != "sweep" && featureType != "loft")
+                if (featureType != "boss" && featureType != "cut"
+                    && featureType != "revolve" && featureType != "revolve_cut"
+                    && featureType != "sweep" && featureType != "sweep_cut"
+                    && featureType != "loft" && featureType != "loft_cut"
+                    && featureType != "surface_loft")
                     return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
                         "UNSUPPORTED_FEATURE_TYPE",
-                        $"feature_type '{featureType}' is not supported. Supported: boss, cut, revolve, sweep, loft.");
+                        $"feature_type '{featureType}' is not supported. Supported: boss, cut, revolve, revolve_cut, sweep, sweep_cut, loft, loft_cut, surface_loft.");
+
+                bool merge = p?.Value<bool?>("merge") ?? true;
+                double thinThickness = p?.Value<double?>("thin_thickness") ?? 0.0;
+                double thinThickness2 = p?.Value<double?>("thin_thickness2") ?? 0.0;
+                string thinTypeStr = (p?.Value<string>("thin_type") ?? "mid_plane").ToLowerInvariant();
+                int thinTypeCode = thinTypeStr == "one_dir" ? 0
+                    : thinTypeStr == "opp_dir" ? 1
+                    : thinTypeStr == "two_dir" ? 3
+                    : 2; // swThinWallMidPlane = 2
+                bool isThin = thinThickness > 0.0;
 
                 // depth (> 0) is required ONLY for a BLIND boss/cut. A through-all (through=true) ignores
                 // depth, and revolve/sweep/loft don't use it — so don't demand it there (KNOWN-LIMITATIONS #13).
@@ -90,14 +105,15 @@ namespace SolidworksExecution.Services
                 // line by coordinate, which only works while the sketch is still active (a closed
                 // sketch's segments are not coordinate-pickable). Revolve handles its own selection
                 // below with the sketch open; FeatureRevolve2 consumes the sketch as the profile.
-                if (featureType != "revolve" && modelDoc.SketchManager.ActiveSketch != null)
+                if (featureType != "revolve" && featureType != "revolve_cut" && modelDoc.SketchManager.ActiveSketch != null)
                     modelDoc.SketchManager.InsertSketch(true);
 
                 var featureMgr = modelDoc.FeatureManager;
                 IFeature feature;
 
-                if (featureType == "revolve")
+                if (featureType == "revolve" || featureType == "revolve_cut")
                 {
+                    bool isRevolveCut = featureType == "revolve_cut";
                     // Requires depth param ignored; needs axis defined by two coordinate points in the sketch
                     double ax1 = p?.Value<double?>("axis_x1") ?? 0.0;
                     double ay1 = p?.Value<double?>("axis_y1") ?? 0.0;
@@ -138,44 +154,87 @@ namespace SolidworksExecution.Services
                     if (!string.IsNullOrEmpty(profileSketchName))
                         modelDoc.Extension.SelectByID2(profileSketchName, "SKETCH", 0, 0, 0, false, 0, null, 0);
 
-                    feature = featureMgr.FeatureRevolve2(
-                        true, true, false, false, false, false,
-                        0, 0, angle, 0, false, false,
-                        0.0, 0.0, 0, 0.0, 0.0, true, true, true) as IFeature;
+                    if (isRevolveCut)
+                    {
+                        feature = featureMgr.FeatureRevolveCut2(
+                            angle, reverse, 0.0, 0, 0,
+                            true, true, false, true, false) as IFeature;
+                        if (feature == null)
+                        {
+                            if (!string.IsNullOrEmpty(profileSketchName))
+                                modelDoc.Extension.SelectByID2(profileSketchName, "SKETCH", 0, 0, 0, false, 0, null, 0);
+                            feature = featureMgr.FeatureRevolve2(
+                                true, true, false, true, reverse, false,
+                                0, 0, angle, 0, false, false,
+                                0.0, 0.0, 0, 0.0, 0.0, true, true, true) as IFeature;
+                        }
+                    }
+                    else
+                    {
+                        feature = featureMgr.FeatureRevolve2(
+                            true, !isThin, isThin, false, reverse, false,
+                            0, 0, angle, 0, false, false,
+                            0.0, 0.0,
+                            isThin ? thinTypeCode : 0,
+                            isThin ? thinThickness : 0.0,
+                            isThin ? thinThickness2 : 0.0,
+                            merge, true, true) as IFeature;
+                    }
                 }
-                else if (featureType == "sweep")
+                else if (featureType == "sweep" || featureType == "sweep_cut")
                 {
+                    bool isSweepCut = featureType == "sweep_cut";
                     string pathSketch = p?.Value<string>("path_sketch");
                     if (string.IsNullOrEmpty(pathSketch))
                         return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
-                            "MISSING_PARAMETER", "sweep requires path_sketch (name of the sketch containing the sweep path).");
+                            "MISSING_PARAMETER", "sweep requires path_sketch (name of the sketch or curve/helix containing the sweep path).");
 
-                    // The profile sketch was already exited by the generic exit above. A sweep needs BOTH
-                    // selected: the profile (selection mark 1) and the path (mark 4). Selecting only the
-                    // path left InsertProtrusionSwept4 with no profile → null.
-                    if (string.IsNullOrEmpty(activeProfileSketchName))
+                    string profSketchParam = p?.Value<string>("profile_sketch");
+                    string profToUse = !string.IsNullOrEmpty(profSketchParam) ? profSketchParam : activeProfileSketchName;
+                    if (string.IsNullOrEmpty(profToUse))
                         return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
-                            "PROFILE_NOT_FOUND", "sweep needs an active profile sketch when called. Create the profile sketch last (it stays active) and pass the path sketch name.");
+                            "PROFILE_NOT_FOUND", "sweep needs an active profile sketch (or profile_sketch param). Create the profile sketch last or pass profile_sketch.");
 
                     modelDoc.ClearSelection2(true);
-                    bool profSel = modelDoc.Extension.SelectByID2(activeProfileSketchName, "SKETCH", 0, 0, 0, false, 1, null, 0);
+                    bool profSel = modelDoc.Extension.SelectByID2(profToUse, "SKETCH", 0, 0, 0, false, 1, null, 0);
                     if (!profSel)
                         return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
-                            "PROFILE_NOT_FOUND", $"Profile sketch '{activeProfileSketchName}' not found.");
+                            "PROFILE_NOT_FOUND", $"Profile sketch '{profToUse}' not found.");
                     bool pathSel = modelDoc.Extension.SelectByID2(pathSketch, "SKETCH", 0, 0, 0, true, 4, null, 0);
                     if (!pathSel)
+                        pathSel = modelDoc.Extension.SelectByID2(pathSketch, "REFERENCECURVES", 0, 0, 0, true, 4, null, 0);
+                    if (!pathSel)
+                    {
+                        var pf = FindFeatureByName(modelDoc, pathSketch, null);
+                        pathSel = pf != null && pf.Select2(true, 4);
+                    }
+                    if (!pathSel)
                         return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
-                            "SKETCH_NOT_FOUND", $"Path sketch '{pathSketch}' not found. Ensure the sketch is named exactly as provided.");
+                            "SKETCH_NOT_FOUND", $"Path sketch/curve '{pathSketch}' not found. Ensure the name matches the feature tree entry.");
 
-                    feature = featureMgr.InsertProtrusionSwept4(
-                        false, false, 0, false, false,
-                        0, 0,
-                        false, 0.0, 0.0, 0, 0,
-                        true, true, true,
-                        0.0, false, false, 0.0, 0) as IFeature;
+                    if (isSweepCut)
+                    {
+                        feature = featureMgr.InsertCutSwept4(
+                            false, false, 0, false, false,
+                            0, 0,
+                            false, 0.0, 0.0, 0, 0,
+                            true, true,
+                            0.0, false, false, true, false) as IFeature;
+                    }
+                    else
+                    {
+                        feature = featureMgr.InsertProtrusionSwept4(
+                            false, false, 0, false, false,
+                            0, 0,
+                            isThin, isThin ? thinThickness : 0.0, isThin ? thinThickness2 : 0.0, isThin ? thinTypeCode : 0, 0,
+                            merge, true, true,
+                            0.0, false, false, 0.0, 0) as IFeature;
+                    }
                 }
-                else if (featureType == "loft")
+                else if (featureType == "loft" || featureType == "loft_cut" || featureType == "surface_loft")
                 {
+                    bool isLoftCut = featureType == "loft_cut";
+                    bool isSurfaceLoft = featureType == "surface_loft";
                     string profilesJson = p?.Value<string>("profiles");
                     if (string.IsNullOrEmpty(profilesJson))
                         return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
@@ -189,25 +248,76 @@ namespace SolidworksExecution.Services
                         return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
                             "INVALID_PARAMETER", "loft requires at least 2 profiles.");
 
+                    JArray guideArray = null;
+                    string guidesJson = p?.Value<string>("guide_curves");
+                    if (!string.IsNullOrWhiteSpace(guidesJson) && guidesJson.Trim() != "[]")
+                    {
+                        try { guideArray = JArray.Parse(guidesJson); }
+                        catch { return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(), "INVALID_PARAMETER", "guide_curves must be a valid JSON array of sketch/curve name strings."); }
+                    }
+
+                    bool closedLoft = p?.Value<bool?>("closed") ?? false;
+                    short startTangency = (short)(p?.Value<int?>("start_tangency") ?? 0);
+                    short endTangency = (short)(p?.Value<int?>("end_tangency") ?? 0);
+
                     if (modelDoc.SketchManager.ActiveSketch != null)
                         modelDoc.SketchManager.InsertSketch(true);
 
                     modelDoc.ClearSelection2(true);
+                    int profMark = (guideArray != null && guideArray.Count > 0) ? 1 : 0;
                     for (int i = 0; i < profileArray.Count; i++)
                     {
                         string skName = profileArray[i].Value<string>();
-                        bool sel = modelDoc.Extension.SelectByID2(skName, "SKETCH", 0, 0, 0, i > 0, 0, null, 0);
+                        bool sel = modelDoc.Extension.SelectByID2(skName, "SKETCH", 0, 0, 0, i > 0, profMark, null, 0);
                         if (!sel)
                             return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
                                 "SKETCH_NOT_FOUND", $"Profile sketch '{skName}' not found.");
                     }
 
-                    feature = featureMgr.InsertProtrusionBlend2(
-                        false, false, false, 0.1,
-                        0, 0,
-                        0.0, 0.0, false, false,
-                        false, 0.0, 0.0, 0,
-                        true, true, true, 0) as IFeature;
+                    if (guideArray != null && guideArray.Count > 0)
+                    {
+                        for (int i = 0; i < guideArray.Count; i++)
+                        {
+                            string gName = guideArray[i].Value<string>();
+                            bool gsel = modelDoc.Extension.SelectByID2(gName, "SKETCH", 0, 0, 0, true, 2, null, 0);
+                            if (!gsel)
+                                gsel = modelDoc.Extension.SelectByID2(gName, "REFERENCECURVES", 0, 0, 0, true, 2, null, 0);
+                            if (!gsel)
+                            {
+                                var gf = FindFeatureByName(modelDoc, gName, null);
+                                gsel = gf != null && gf.Select2(true, 2);
+                            }
+                            if (!gsel)
+                                return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                                    "GUIDE_NOT_FOUND", $"Guide curve '{gName}' not found.");
+                        }
+                    }
+
+                    if (isSurfaceLoft)
+                    {
+                        string lastBefore = LastFeatureName(modelDoc);
+                        modelDoc.InsertLoftRefSurface2(closedLoft, false, false, 0.1, startTangency, endTangency);
+                        modelDoc.EditRebuild3();
+                        string lastAfter = LastFeatureName(modelDoc);
+                        feature = (lastAfter != lastBefore) ? FindFeatureByName(modelDoc, lastAfter, null) : null;
+                    }
+                    else if (isLoftCut)
+                    {
+                        feature = featureMgr.InsertCutBlend(
+                            closedLoft, false, false, 0.1,
+                            startTangency, endTangency,
+                            isThin, isThin ? thinThickness : 0.0, isThin ? thinThickness2 : 0.0, isThin ? (short)thinTypeCode : (short)0,
+                            true, true) as IFeature;
+                    }
+                    else
+                    {
+                        feature = featureMgr.InsertProtrusionBlend2(
+                            closedLoft, false, false, 0.1,
+                            startTangency, endTangency,
+                            0.0, 0.0, false, false,
+                            isThin, isThin ? thinThickness : 0.0, isThin ? thinThickness2 : 0.0, isThin ? (short)thinTypeCode : (short)0,
+                            merge, true, true, 0) as IFeature;
+                    }
                 }
                 else if (featureType == "cut")
                 {
@@ -296,16 +406,35 @@ namespace SolidworksExecution.Services
                             "FACE_NOT_FOUND",
                             $"up_to_face_index {upToFaceIndex} could not be selected. Call analyze_model(faces) for valid indices.");
 
-                    feature = featureMgr.FeatureExtrusion3(
-                        true, false, reverse,
-                        endCond, 0,
-                        depthVal, 0,
-                        false, false, false, false,
-                        0, 0,
-                        false, false, false, false,
-                        true, true, true,
-                        (int)swStartConditions_e.swStartSketchPlane, 0,
-                        false) as IFeature;
+                    if (isThin)
+                    {
+                        feature = featureMgr.FeatureExtrusionThin2(
+                            true, false, reverse,
+                            endCond, 0,
+                            depthVal, 0,
+                            false, false, false, false,
+                            0, 0,
+                            false, false, false, false,
+                            merge,
+                            thinThickness, thinThickness2, 0.0,
+                            thinTypeCode, 0, false, 0.0,
+                            true, true,
+                            (int)swStartConditions_e.swStartSketchPlane, 0,
+                            false) as IFeature;
+                    }
+                    else
+                    {
+                        feature = featureMgr.FeatureExtrusion3(
+                            true, false, reverse,
+                            endCond, 0,
+                            depthVal, 0,
+                            false, false, false, false,
+                            0, 0,
+                            false, false, false, false,
+                            merge, true, true,
+                            (int)swStartConditions_e.swStartSketchPlane, 0,
+                            false) as IFeature;
+                    }
                 }
 
                 if (feature == null)
@@ -497,12 +626,13 @@ namespace SolidworksExecution.Services
 
                 modelDoc.ClearSelection2(true);
 
-                // Selection priority: edge_indices (robust) → edges_json (coords) → ex/ey/ez (single coord).
-                // edge_indices is a JSON array of integers matching the `i` field from analyze_model(edges).
-                // It reuses the EXACT same enumeration (GetBodies2(swSolidBody,true) → GetEdges()), so the
-                // index is stable and selection bypasses the coordinate pick tolerance entirely — the fix for
-                // crowded / concave (inner-corner, small-radius) edges that SelectByID2 can't disambiguate
-                // (KNOWN-LIMITATIONS #6).
+                // Selection priority: edge_indices → face_index (outer loop) → feature_name (feature edges)
+                // → edges_json (coords) → ex/ey/ez (single coord).
+                int faceIdxParam = p?.Value<int?>("face_index") ?? -1;
+                string featNameParam = p?.Value<string>("feature_name") ?? "";
+                string edgeTypeFilter = p?.Value<string>("edge_type") ?? "";
+                int onFaceIdxParam = p?.Value<int?>("on_face_index") ?? -1;
+
                 string edgeIndicesJson = p?.Value<string>("edge_indices");
                 JArray indexArray = null;
                 if (!string.IsNullOrEmpty(edgeIndicesJson))
@@ -522,20 +652,7 @@ namespace SolidworksExecution.Services
 
                 if (indexArray != null && indexArray.Count > 0)
                 {
-                    // Flatten all solid-body edges in the SAME order analyze_model(edges) reports, then select
-                    // the i-th IEdge directly (no coordinate pick).
-                    var partDoc = modelDoc as IPartDoc;
-                    var allEdges = new List<IEdge>();
-                    object[] bodies = partDoc?.GetBodies2((int)swBodyType_e.swSolidBody, true) as object[];
-                    if (bodies != null)
-                        foreach (var b in bodies)
-                        {
-                            var body = b as IBody2;
-                            if (body == null) continue;
-                            object[] es = body.GetEdges() as object[];
-                            if (es == null) continue;
-                            foreach (var e in es) { var ed = e as IEdge; if (ed != null) allEdges.Add(ed); }
-                        }
+                    var allEdges = CollectSolidEdges(modelDoc);
                     for (int i = 0; i < indexArray.Count; i++)
                     {
                         int ei = indexArray[i].Value<int>();
@@ -547,6 +664,34 @@ namespace SolidworksExecution.Services
                         if (!sel)
                             return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
                                 "EDGE_NOT_FOUND", $"Failed to select edge index {ei}.");
+                    }
+                }
+                else if (faceIdxParam >= 0)
+                {
+                    var loopEdges = CollectFaceOuterLoopEdges(modelDoc, faceIdxParam);
+                    if (loopEdges.Count == 0)
+                        return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                            "EDGE_NOT_FOUND", $"No outer-loop edges found on face_index {faceIdxParam}.");
+                    for (int i = 0; i < loopEdges.Count; i++)
+                    {
+                        var edgeEnt = loopEdges[i] as IEntity;
+                        if (edgeEnt == null || !edgeEnt.Select4(i > 0, null))
+                            return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                                "EDGE_NOT_FOUND", $"Failed to select outer-loop edge #{i} of face {faceIdxParam}.");
+                    }
+                }
+                else if (!string.IsNullOrWhiteSpace(featNameParam))
+                {
+                    var featEdges = CollectFeatureEdges(modelDoc, featNameParam, edgeTypeFilter, onFaceIdxParam);
+                    if (featEdges.Count == 0)
+                        return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                            "EDGE_NOT_FOUND", $"No matching edges found on feature '{featNameParam}' (edge_type='{edgeTypeFilter}', on_face_index={onFaceIdxParam}).");
+                    for (int i = 0; i < featEdges.Count; i++)
+                    {
+                        var edgeEnt = featEdges[i] as IEntity;
+                        if (edgeEnt == null || !edgeEnt.Select4(i > 0, null))
+                            return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                                "EDGE_NOT_FOUND", $"Failed to select edge #{i} of feature '{featNameParam}'.");
                     }
                 }
                 else if (edgeArray != null && edgeArray.Count > 0)
@@ -569,20 +714,21 @@ namespace SolidworksExecution.Services
                     double? ez = p?.Value<double?>("ez");
                     if (ex == null || ey == null || ez == null)
                         return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
-                            "MISSING_PARAMETER", "ex, ey, ez are required (3D coordinates of a point on the target edge), or provide edges_json for multiple edges.");
+                            "MISSING_PARAMETER", "Provide edge_indices, face_index, feature_name, edges_json, or ex/ey/ez.");
                     bool sel = modelDoc.Extension.SelectByID2("", "EDGE", ex.Value, ey.Value, ez.Value, false, 0, null, 0);
                     if (!sel)
                         return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
                             "EDGE_NOT_FOUND", $"No edge found at or near ({ex.Value}, {ey.Value}, {ez.Value}).");
                 }
 
+                bool? tangentPropParam = p?.Value<bool?>("tangent_propagate");
                 IFeature feature;
                 if (featureType == "fillet")
                 {
-                    // Options must include swFeatureFilletUniformRadius (2) for a constant-radius fillet;
-                    // Propagate (1) alone left R1 unapplied and FeatureFillet3 returned null on SW2026.
-                    int filletOpts = (int)(swFeatureFilletOptions_e.swFeatureFilletPropagate
-                                         | swFeatureFilletOptions_e.swFeatureFilletUniformRadius);
+                    bool prop = tangentPropParam ?? true;
+                    // swFeatureFilletPropagate=1, swFeatureFilletUniformRadius=2
+                    int filletOpts = (int)swFeatureFilletOptions_e.swFeatureFilletUniformRadius
+                                   | (prop ? (int)swFeatureFilletOptions_e.swFeatureFilletPropagate : 0);
                     feature = modelDoc.FeatureManager.FeatureFillet3(
                         filletOpts,
                         radiusOrDist.Value,   // R1
@@ -598,17 +744,11 @@ namespace SolidworksExecution.Services
                 }
                 else // chamfer
                 {
-                    // Two chamfer modes (grown for level-2-2: Chamfer1 dist-angle @45°, Chamfer2 dist-dist 3×5).
-                    // InsertFeatureChamfer(Options, ChamferType, Width, Angle, OtherDist, VC1, VC2, VC3):
-                    //   Width = D1 (first-face setback), Angle = radians (AngleDistance), OtherDist = D2
-                    //   (second-face setback, DistanceDistance). Enum values are compile-time constants,
-                    //   inlined by the C# compiler -> no runtime swconst load (ADR-018):
-                    //   swChamferAngleDistance=1, swChamferDistanceDistance=2, swFeatureChamferFlipDirection=1.
-                    // A DistanceDistance chamfer is directional (which face gets D1 vs D2) — a wrong side is
-                    // corrected by chamfer_flip (the FlipDirection option), same idea as rib/extrude reverse.
                     string chamferType = (p?.Value<string>("chamfer_type") ?? "distance_angle").ToLowerInvariant();
                     bool chamferFlip = p?.Value<bool?>("chamfer_flip") ?? false;
-                    int chamferOpts = chamferFlip ? (int)swFeatureChamferOption_e.swFeatureChamferFlipDirection : 0;
+                    bool prop = tangentPropParam ?? false;
+                    // swFeatureChamferFlipDirection=1, swFeatureChamferTangentPropagation=4
+                    int chamferOpts = (chamferFlip ? 1 : 0) | (prop ? 4 : 0);
                     if (chamferType == "distance_distance")
                     {
                         double? dist2 = p?.Value<double?>("distance2");
@@ -870,15 +1010,18 @@ namespace SolidworksExecution.Services
                 var p = request.Params as JObject;
                 string patternType = (p?.Value<string>("pattern_type") ?? "").ToLowerInvariant();
                 string featureName = p?.Value<string>("feature_name");
+                bool patternBodies = p?.Value<bool?>("pattern_bodies") ?? false;
+                string bodyIndicesJson = p?.Value<string>("body_indices") ?? "";
+                bool mergeMirror = p?.Value<bool?>("merge") ?? true;
 
                 if (patternType != "linear" && patternType != "circular" && patternType != "mirror")
                     return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
                         "MISSING_PARAMETER",
                         "pattern_type is required: 'linear', 'circular', or 'mirror'.");
-                if (string.IsNullOrEmpty(featureName) && patternType != "mirror")
+                if (string.IsNullOrEmpty(featureName) && patternType != "mirror" && !patternBodies)
                     return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
                         "MISSING_PARAMETER",
-                        "feature_name is required (name of the feature to pattern, e.g. 'Boss-Extrude1').");
+                        "feature_name is required (name of the feature to pattern, e.g. 'Boss-Extrude1'), or set pattern_bodies=true.");
 
                 var modelDoc = _solidWorks.IActiveDoc2 as IModelDoc2;
                 if (modelDoc == null)
@@ -894,85 +1037,97 @@ namespace SolidworksExecution.Services
                 if (patternType == "linear")
                 {
                     string direction = (p?.Value<string>("direction") ?? "X").ToUpperInvariant();
+                    string direction2 = (p?.Value<string>("direction2") ?? "").ToUpperInvariant();
                     double spacing = p?.Value<double?>("spacing") ?? 0.01;
                     int count = p?.Value<int?>("count") ?? 2;
                     int count2 = p?.Value<int?>("count2") ?? 1;
                     double spacing2 = p?.Value<double?>("spacing2") ?? 0.01;
                     bool flip = p?.Value<bool?>("flip") ?? false;
+                    bool flip2 = p?.Value<bool?>("flip2") ?? false;
 
-                    // Select seed feature with mark=4
                     modelDoc.ClearSelection2(true);
-                    bool featSel = modelDoc.Extension.SelectByID2(featureName, "BODYFEATURE", 0, 0, 0, false, 4, null, 0);
-                    if (!featSel)
-                        return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
-                            "FEATURE_NOT_FOUND",
-                            $"Feature '{featureName}' not found. Ensure the name matches the feature tree entry exactly.");
-
-                    // Select direction entity with mark=1:
-                    // X→Right Plane (normal=X), Y→Top Plane (normal=Y), Z→Front Plane (normal=Z)
-                    string dirPlane;
-                    switch (direction)
+                    if (patternBodies)
                     {
-                        case "Y": dirPlane = "Top Plane";   break;
-                        case "Z": dirPlane = "Front Plane"; break;
-                        default:  dirPlane = "Right Plane"; break; // X
+                        string bErr;
+                        if (!SelectSolidBodiesForPattern(modelDoc, bodyIndicesJson, 256, out bErr, featureName))
+                            return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(), "BODY_NOT_FOUND", bErr);
                     }
-                    // append=true keeps the seed feature (mark=4) selected; language-independent (ADR-007)
+                    else
+                    {
+                        // Select seed feature with mark=4
+                        bool featSel = modelDoc.Extension.SelectByID2(featureName, "BODYFEATURE", 0, 0, 0, false, 4, null, 0);
+                        if (!featSel)
+                        {
+                            var mf = FindFeatureByName(modelDoc, featureName, null);
+                            featSel = mf != null && mf.Select2(false, 4);
+                        }
+                        if (!featSel)
+                            return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                                "FEATURE_NOT_FOUND",
+                                $"Feature '{featureName}' not found. Ensure the name matches the feature tree entry exactly.");
+                    }
+
+                    // Select direction 1 entity with mark=1:
+                    // X→Right Plane (normal=X), Y→Top Plane (normal=Y), Z→Front Plane (normal=Z)
+                    string dirPlane = direction == "Y" ? "Top Plane" : (direction == "Z" ? "Front Plane" : "Right Plane");
                     bool dirSel = SelectPlaneFlexible(modelDoc, dirPlane, true, 1);
                     if (!dirSel)
                         return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
                             "DIRECTION_NOT_FOUND",
                             $"Direction plane '{dirPlane}' not found. Ensure default planes exist in the document.");
 
-                    // FeatureLinearPattern3(Num1, Spacing1, Num2, Spacing2, FlipDir1, FlipDir2,
-                    // DName1, DName2, GeometryPattern, VaryInstance) — reflection-verified
-                    // (ADR-035). FlipDir1 exposed as 'flip' (v0.7.0): pattern toward the NEGATIVE
-                    // axis. FlipDir2 stays false — the D2 direction entity is not wired (count2
-                    // is accepted but has no direction-2 selection; see the contract note).
+                    // Optional Direction 2 entity with mark=2 when count2 > 1
+                    if (count2 > 1)
+                    {
+                        if (string.IsNullOrEmpty(direction2))
+                            direction2 = direction == "X" ? "Y" : "X";
+                        string dir2Plane = direction2 == "Y" ? "Top Plane" : (direction2 == "Z" ? "Front Plane" : "Right Plane");
+                        bool dir2Sel = SelectPlaneFlexible(modelDoc, dir2Plane, true, 2);
+                        if (!dir2Sel)
+                            return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                                "DIRECTION_NOT_FOUND",
+                                $"Direction-2 plane '{dir2Plane}' not found.");
+                    }
+
                     feature = featureMgr.FeatureLinearPattern3(
                         count, spacing,
                         count2, spacing2,
-                        flip, false,
+                        flip, flip2,
                         null, null,
-                        false, false) as IFeature; // geometryPattern=false (SW default). NOTE: disjoint instances warn & are skipped — see KNOWN-LIMITATIONS.md; geometryPattern=true returns null here, not a safe blanket default.
+                        false, false) as IFeature;
                 }
                 else if (patternType == "mirror")
                 {
-                    // Mirror pattern (grown for 4-1's Mirror1): mirrors FEATURES about a plane.
-                    // InsertMirrorFeature2 selection marks read from the local CHM (ADR-035):
-                    // features to mirror = mark 1, mirror plane / planar face = mark 2.
                     string planeName = p?.Value<string>("plane");
                     if (string.IsNullOrEmpty(planeName)) planeName = "Right Plane";
                     bool geometryPattern = p?.Value<bool?>("geometry_pattern") ?? false;
 
                     var mirrorNames = new List<string>();
-                    string featuresJson = p?.Value<string>("features_json");
-                    if (!string.IsNullOrEmpty(featuresJson) && featuresJson != "[]")
+                    if (!patternBodies)
                     {
-                        try
+                        string featuresJson = p?.Value<string>("features_json");
+                        if (!string.IsNullOrEmpty(featuresJson) && featuresJson != "[]")
                         {
-                            var arr = JArray.Parse(featuresJson);
-                            foreach (var t in arr) mirrorNames.Add(t.ToString());
+                            try
+                            {
+                                var arr = JArray.Parse(featuresJson);
+                                foreach (var t in arr) mirrorNames.Add(t.ToString());
+                            }
+                            catch (Exception ex)
+                            {
+                                return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                                    "INVALID_PARAMETER",
+                                    $"features_json must be a JSON array of feature tree names: {ex.Message}");
+                            }
                         }
-                        catch (Exception ex)
-                        {
+                        else if (!string.IsNullOrEmpty(featureName))
+                            mirrorNames.Add(featureName);
+                        if (mirrorNames.Count == 0)
                             return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
-                                "INVALID_PARAMETER",
-                                $"features_json must be a JSON array of feature tree names: {ex.Message}");
-                        }
+                                "MISSING_PARAMETER",
+                                "mirror requires features_json, feature_name, or pattern_bodies=true.");
                     }
-                    else if (!string.IsNullOrEmpty(featureName))
-                        mirrorNames.Add(featureName);
-                    if (mirrorNames.Count == 0)
-                        return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
-                            "MISSING_PARAMETER",
-                            "mirror requires features_json (JSON array of feature tree names, e.g. '[\"Edge-Flange1\",\"Sketched Bend2\"]') or feature_name.");
 
-                    // Sheet-metal parts keep a (suppressed) Flat-Pattern as the LAST feature with the
-                    // rollback bar AFTER it; the generic InsertMirrorFeature2 would insert after
-                    // Flat-Pattern (illegal → null; live-caught on the scratch test — the sheet-metal-
-                    // aware bend API handles this itself). Same fix as the sheet-metal cut (ADR-026):
-                    // roll the bar before Flat-Pattern, insert, restore.
                     IFeature mirrorFlatPat = FindFlatPattern(modelDoc);
                     bool mirrorRolled = false;
                     if (mirrorFlatPat != null)
@@ -987,29 +1142,44 @@ namespace SolidworksExecution.Services
                     try
                     {
                         modelDoc.ClearSelection2(true);
-                        foreach (var nm in mirrorNames)
+                        if (patternBodies)
                         {
-                            bool sel = modelDoc.Extension.SelectByID2(nm, "BODYFEATURE", 0, 0, 0, true, 1, null, 0);
-                            if (!sel)
+                            string bErr;
+                            if (!SelectSolidBodiesForPattern(modelDoc, bodyIndicesJson, 256, out bErr))
+                                return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(), "BODY_NOT_FOUND", bErr);
+                        }
+                        else
+                        {
+                            foreach (var nm in mirrorNames)
                             {
-                                // Fallback for feature types BODYFEATURE won't match: the same tree walk
-                                // analyze uses + IFeature.Select2 with the mark.
-                                var mf = FindFeatureByName(modelDoc, nm, null);
-                                sel = mf != null && mf.Select2(true, 1);
+                                bool sel = modelDoc.Extension.SelectByID2(nm, "BODYFEATURE", 0, 0, 0, true, 1, null, 0);
+                                if (!sel)
+                                {
+                                    var mf = FindFeatureByName(modelDoc, nm, null);
+                                    sel = mf != null && mf.Select2(true, 1);
+                                }
+                                if (!sel)
+                                    return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                                        "FEATURE_NOT_FOUND",
+                                        $"Feature '{nm}' not found for mirror. Names must match the feature tree exactly.");
                             }
-                            if (!sel)
-                                return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
-                                    "FEATURE_NOT_FOUND",
-                                    $"Feature '{nm}' not found for mirror. Names must match the feature tree exactly.");
                         }
 
-                        if (!SelectPlaneFlexible(modelDoc, planeName, true, 2))
+                        int mirrorFaceIdx = p?.Value<int?>("mirror_face_index") ?? -1;
+                        if (mirrorFaceIdx >= 0)
+                        {
+                            if (!SelectFaceByIndexAppend(modelDoc, mirrorFaceIdx, 2))
+                                return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                                    "FACE_NOT_FOUND",
+                                    $"Mirror face index {mirrorFaceIdx} not found. Call analyze_model(faces) for valid indices.");
+                        }
+                        else if (!SelectPlaneFlexible(modelDoc, planeName, true, 2))
                             return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
                                 "PLANE_NOT_FOUND",
-                                $"Mirror plane '{planeName}' not found. Use a default plane name or a created reference plane's name.");
+                                $"Mirror plane '{planeName}' not found. Use a default plane name, a created reference plane's name, or mirror_face_index.");
 
-                        feature = featureMgr.InsertMirrorFeature2(false, geometryPattern, false, false, 0) as IFeature;
-                        ExecLog.Write($"mirror: features=[{string.Join(",", mirrorNames)}] plane={planeName} rolled={mirrorRolled} -> {(feature == null ? "NULL" : feature.Name)}");
+                        feature = featureMgr.InsertMirrorFeature2(patternBodies, geometryPattern, patternBodies ? mergeMirror : false, false, 0) as IFeature;
+                        ExecLog.Write($"mirror: bodies={patternBodies} features=[{string.Join(",", mirrorNames)}] plane={planeName} faceIdx={mirrorFaceIdx} rolled={mirrorRolled} -> {(feature == null ? "NULL" : feature.Name)}");
                     }
                     finally
                     {
@@ -1023,41 +1193,64 @@ namespace SolidworksExecution.Services
                 else // circular
                 {
                     string axisName = p?.Value<string>("axis_name");
+                    int axisFaceIdx = p?.Value<int?>("axis_face_index") ?? -1;
                     int count = p?.Value<int?>("count") ?? 4;
                     double angleDeg = p?.Value<double?>("angle") ?? 90.0;
                     double angleRad = angleDeg * Math.PI / 180.0;
-                    // equal_spacing=true (default): angle = TOTAL angle spread across all instances (pass
-                    // 360 for a full ring). equal_spacing=false: angle = the angle BETWEEN adjacent
-                    // instances (matches a model authored that way; can exceed 360 and wrap/overlap).
                     bool equalSpacing = p?.Value<bool?>("equal_spacing") ?? true;
+                    bool flip = p?.Value<bool?>("flip") ?? false;
 
-                    if (string.IsNullOrEmpty(axisName))
+                    if (axisFaceIdx < 0 && string.IsNullOrEmpty(axisName))
                         return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
                             "MISSING_PARAMETER",
-                            "circular pattern requires axis_name (name of the rotation axis, e.g. 'Axis1'). Create one first with add_reference_geometry.");
+                            "circular pattern requires axis_face_index (cylindrical/conical face index from analyze_model(faces)) or axis_name (e.g. 'Axis1').");
 
-                    // Select seed feature with mark=4
                     modelDoc.ClearSelection2(true);
-                    bool featSel = modelDoc.Extension.SelectByID2(featureName, "BODYFEATURE", 0, 0, 0, false, 4, null, 0);
-                    if (!featSel)
-                        return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
-                            "FEATURE_NOT_FOUND",
-                            $"Feature '{featureName}' not found.");
+                    if (patternBodies)
+                    {
+                        string bErr;
+                        if (!SelectSolidBodiesForPattern(modelDoc, bodyIndicesJson, 256, out bErr, featureName))
+                            return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(), "BODY_NOT_FOUND", bErr);
+                    }
+                    else
+                    {
+                        // Select seed feature with mark=4
+                        bool featSel = modelDoc.Extension.SelectByID2(featureName, "BODYFEATURE", 0, 0, 0, false, 4, null, 0);
+                        if (!featSel)
+                        {
+                            var mf = FindFeatureByName(modelDoc, featureName, null);
+                            featSel = mf != null && mf.Select2(false, 4);
+                        }
+                        if (!featSel)
+                            return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                                "FEATURE_NOT_FOUND",
+                                $"Feature '{featureName}' not found.");
+                    }
 
-                    // Select axis with mark=1 — try AXIS type first, then REFERENCECURVES
-                    bool axisSel = modelDoc.Extension.SelectByID2(axisName, "AXIS", 0, 0, 0, true, 1, null, 0);
-                    if (!axisSel)
-                        axisSel = modelDoc.Extension.SelectByID2(axisName, "REFERENCECURVES", 0, 0, 0, true, 1, null, 0);
-                    if (!axisSel)
-                        return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
-                            "AXIS_NOT_FOUND",
-                            $"Axis '{axisName}' not found. Create a reference axis with add_reference_geometry first.");
+                    // Select rotation axis with mark=1: either cylindrical face (works for ANY offset bore!) or named RefAxis
+                    if (axisFaceIdx >= 0)
+                    {
+                        if (!SelectFaceByIndexAppend(modelDoc, axisFaceIdx, 1))
+                            return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                                "FACE_NOT_FOUND",
+                                $"axis_face_index {axisFaceIdx} could not be selected. Call analyze_model(faces) for cylindrical/conical face indices.");
+                    }
+                    else
+                    {
+                        bool axisSel = modelDoc.Extension.SelectByID2(axisName, "AXIS", 0, 0, 0, true, 1, null, 0);
+                        if (!axisSel)
+                            axisSel = modelDoc.Extension.SelectByID2(axisName, "REFERENCECURVES", 0, 0, 0, true, 1, null, 0);
+                        if (!axisSel)
+                            return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                                "AXIS_NOT_FOUND",
+                                $"Axis '{axisName}' not found. Create a reference axis with add_reference_geometry or pass axis_face_index.");
+                    }
 
                     feature = featureMgr.FeatureCircularPattern4(
                         count, angleRad,
-                        false,
+                        flip,
                         null,
-                        false, equalSpacing, false) as IFeature; // geometryPattern=false (SW default); see KNOWN-LIMITATIONS.md re: disjoint instances
+                        false, equalSpacing, false) as IFeature;
                 }
 
                 if (feature == null)
@@ -1142,15 +1335,38 @@ namespace SolidworksExecution.Services
                     return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
                         "DOCUMENT_CAST_FAILED", "Active document is not castable to IPartDoc.");
 
-                // Apply material — "" config name = all configurations
-                partDoc.SetMaterialPropertyName2("", library, materialName);
-
-                // Verify material was applied
-                string appliedMaterial = partDoc.GetMaterialPropertyName2("", out string appliedDb);
+                // Apply material with GOST & EN/RU locale fallback (e.g. 'Д16Т' -> '2024-T3',
+                // '2024 Alloy' -> '2024 Сплав' on Russian SolidWorks installs).
+                string appliedMaterial = null;
+                string appliedDb = null;
+                var candidates = BuildMaterialCandidates(materialName);
+                foreach (var cand in candidates)
+                {
+                    partDoc.SetMaterialPropertyName2("", library, cand);
+                    string chkMat = partDoc.GetMaterialPropertyName2("", out string chkDb);
+                    if (!string.IsNullOrEmpty(chkMat) &&
+                        chkMat.Equals(cand, StringComparison.OrdinalIgnoreCase))
+                    {
+                        appliedMaterial = chkMat;
+                        appliedDb = chkDb;
+                        break;
+                    }
+                }
+                if (string.IsNullOrEmpty(appliedMaterial))
+                {
+                    // Last check: maybe SolidWorks accepted the exact requested name with slight casing diff
+                    string chkMat = partDoc.GetMaterialPropertyName2("", out string chkDb);
+                    if (!string.IsNullOrEmpty(chkMat) &&
+                        candidates.Any(c => chkMat.IndexOf(c, StringComparison.OrdinalIgnoreCase) >= 0))
+                    {
+                        appliedMaterial = chkMat;
+                        appliedDb = chkDb;
+                    }
+                }
                 if (string.IsNullOrEmpty(appliedMaterial))
                     return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
                         "MATERIAL_NOT_FOUND",
-                        $"Material '{materialName}' in library '{library}' was not found or could not be applied. Check spelling and ensure the material library is installed.");
+                        $"Material '{materialName}' in library '{library}' was not found (tried: {string.Join(", ", candidates)}). Call search_materials to find exact local library names.");
 
                 var response = new ExecutionResponse
                 {

@@ -36,9 +36,11 @@ MATE_ALIGNMENTS = frozenset(("aligned", "anti_aligned", "closest"))
 ANCHOR_KINDS_FACE = frozenset(("plane", "cylinder", "cone", "sphere"))
 ANCHOR_KINDS_EDGE = frozenset(("line", "circle"))
 ANCHOR_KINDS = ANCHOR_KINDS_FACE | ANCHOR_KINDS_EDGE
-NODE_TYPES = frozenset(("box", "sketch", "extrude", "revolve", "sweep", "rib", "hole", "fillet",
-                        "chamfer", "loft", "linear_pattern", "circular_pattern", "sheet_metal",
-                        "sketched_bend", "mirror", "edge_flange")) \
+NODE_TYPES = frozenset(("box", "sketch", "sketch_3d", "extrude", "revolve", "sweep", "rib", "hole", "fillet",
+                        "chamfer", "loft", "surface_loft", "thicken", "helix", "combine",
+                        "linear_pattern", "circular_pattern", "sheet_metal",
+                        "sketched_bend", "mirror", "edge_flange", "cosmetic_thread", "hole_wizard",
+                        "shell", "draft", "thread")) \
     | ASSEMBLY_NODE_TYPES
 PROFILE_KINDS = frozenset(("rectangle", "circle", "line", "arc", "ellipse", "spline"))
 # Optional boolean flags any profile primitive may carry (mirrors analyze_model's per-segment flag).
@@ -55,9 +57,16 @@ BODY_PRODUCERS = frozenset(("box", "extrude", "revolve", "sweep"))  # node types
 # (the compiler substitutes the seed's runtime-created feature name). Patterns themselves are
 # producers too: a grid composes as a pattern OF a pattern (the D2-less linear tool).
 FEATURE_PRODUCERS = frozenset(("box", "extrude", "revolve", "sweep", "rib", "hole", "fillet", "chamfer",
-                               "loft", "linear_pattern", "circular_pattern", "sheet_metal",
-                               "sketched_bend", "mirror", "edge_flange"))
+                               "loft", "surface_loft", "thicken", "helix", "combine",
+                               "linear_pattern", "circular_pattern", "sheet_metal",
+                               "sketched_bend", "mirror", "edge_flange", "cosmetic_thread", "hole_wizard",
+                               "shell", "draft", "thread"))
 CHAMFER_TYPES = frozenset(("distance_angle", "distance_distance"))
+HOLE_WIZARD_TYPES = frozenset(("tap", "counterbore", "countersink", "hole", "pipe_tap"))
+HOLE_WIZARD_STANDARDS = frozenset(("iso", "din", "ansi_metric", "ansi_inch", "bsi", "jis", "gb"))
+HOLE_WIZARD_ENDS = frozenset(("blind", "through_all", "through_next"))
+COSMETIC_THREAD_MODES = frozenset(("with_callout", "without_callout", "none"))
+COSMETIC_THREAD_ENDS = frozenset(("blind", "up_to_next", "through"))
 BEND_POSITIONS = frozenset(("centerline", "material_inside", "material_outside", "bend_outside"))
 # Edge flange adds 'bend_sharp' (swFlangePositionTypes_e 5) to the shared position set.
 EDGE_FLANGE_POSITIONS = BEND_POSITIONS | frozenset(("bend_sharp",))
@@ -245,24 +254,23 @@ def validate(graph):
                 errors.append("%s: a sweep must immediately follow its PROFILE sketch node '%s'." % (label, sk))
             path = node.get("path")
             if not isinstance(path, str) or not path:
-                errors.append("%s: 'path' (id of an EARLIER sketch node holding the sweep path) "
+                errors.append("%s: 'path' (id of an EARLIER sketch, sketch_3d, or helix node holding the sweep path) "
                               "is required." % label)
-            elif seen.get(path) != "sketch":
-                errors.append("%s: 'path' must reference an earlier sketch node (got '%s')." % (label, path))
+            elif seen.get(path) not in ("sketch", "sketch_3d", "helix"):
+                errors.append("%s: 'path' must reference an earlier sketch, sketch_3d, or helix node (got '%s')." % (label, path))
             elif path == sk:
-                errors.append("%s: 'path' and 'sketch' (profile) must be two DIFFERENT sketch nodes." % label)
+                errors.append("%s: 'path' and 'sketch' (profile) must be two DIFFERENT nodes." % label)
 
         elif ntype == "linear_pattern":
-            # Linear pattern (v0.7.0): canonical axis direction + flip; SINGLE direction by
-            # design (the tool's documented count2/spacing2 second direction is unwired in C# —
-            # a grid composes as a pattern OF a pattern instead).
             tgt = node.get("feature")
-            if not isinstance(tgt, str) or not tgt:
-                errors.append("%s: 'feature' (id of an earlier feature-producing node — the pattern seed) "
-                              "is required." % label)
-            elif seen.get(tgt) not in FEATURE_PRODUCERS:
-                errors.append("%s: 'feature' must reference an earlier %s node (got '%s')."
-                              % (label, "/".join(sorted(FEATURE_PRODUCERS)), tgt))
+            pat_bodies = node.get("pattern_bodies") is True
+            if not pat_bodies:
+                if not isinstance(tgt, str) or not tgt:
+                    errors.append("%s: 'feature' (id of an earlier feature-producing node — the pattern seed) "
+                                  "is required (or set pattern_bodies=true)." % label)
+                elif seen.get(tgt) not in FEATURE_PRODUCERS:
+                    errors.append("%s: 'feature' must reference an earlier %s node (got '%s')."
+                                  % (label, "/".join(sorted(FEATURE_PRODUCERS)), tgt))
             if node.get("direction") not in PATTERN_DIRECTIONS:
                 errors.append("%s: 'direction' must be one of %s (got %r)."
                               % (label, sorted(PATTERN_DIRECTIONS), node.get("direction")))
@@ -276,17 +284,23 @@ def validate(graph):
 
         elif ntype == "circular_pattern":
             tgt = node.get("feature")
-            if not isinstance(tgt, str) or not tgt:
-                errors.append("%s: 'feature' (id of an earlier feature-producing node — the pattern seed) "
-                              "is required." % label)
-            elif seen.get(tgt) not in FEATURE_PRODUCERS:
-                errors.append("%s: 'feature' must reference an earlier %s node (got '%s')."
-                              % (label, "/".join(sorted(FEATURE_PRODUCERS)), tgt))
+            pat_bodies = node.get("pattern_bodies") is True
+            if not pat_bodies:
+                if not isinstance(tgt, str) or not tgt:
+                    errors.append("%s: 'feature' (id of an earlier feature-producing node — the pattern seed) "
+                                  "is required (or set pattern_bodies=true)." % label)
+                elif seen.get(tgt) not in FEATURE_PRODUCERS:
+                    errors.append("%s: 'feature' must reference an earlier %s node (got '%s')."
+                                  % (label, "/".join(sorted(FEATURE_PRODUCERS)), tgt))
             axis = node.get("axis")
             datums = axis.get("datums") if isinstance(axis, dict) else None
-            if (not isinstance(datums, list) or len(datums) != 2
+            axis_face = axis.get("face") if isinstance(axis, dict) else None
+            if axis_face is not None:
+                if not isinstance(axis_face, dict) or not _is_point3(axis_face.get("near")):
+                    errors.append("%s: axis.face must be {near:[x,y,z], hint?} (a point on the cylindrical/conical face)." % label)
+            elif (not isinstance(datums, list) or len(datums) != 2
                     or any(d not in DATUMS for d in datums) or datums[0] == datums[1]):
-                errors.append("%s: axis.datums must be two DISTINCT canonical datums out of %s."
+                errors.append("%s: axis.datums must be two DISTINCT canonical datums out of %s (or provide axis.face)."
                               % (label, sorted(DATUMS)))
             count = node.get("count")
             if not (isinstance(count, int) and not isinstance(count, bool) and count >= 2):
@@ -302,9 +316,12 @@ def validate(graph):
             if not _is_pos_number(node.get("radius")):
                 errors.append("%s: 'radius' must be a positive number (meters)." % label)
             edges = node.get("edges")
-            if not isinstance(edges, list) or len(edges) == 0:
-                errors.append("%s: 'edges' must be a non-empty array of edge anchors "
-                              "({near:[x,y,z], hint?})." % label)
+            ef = node.get("edge_filter")
+            if ef is not None:
+                if not isinstance(ef, dict):
+                    errors.append("%s: 'edge_filter' must be an object (e.g. {edge_type:'circle', radius:0.0135, y_min:-0.001, y_max:0.001})." % label)
+            elif not isinstance(edges, list) or len(edges) == 0:
+                errors.append("%s: 'edges' (non-empty array of edge anchors) or 'edge_filter' is required." % label)
             else:
                 for j, e in enumerate(edges):
                     if not isinstance(e, dict) or not _is_point3(e.get("near")):
@@ -312,8 +329,6 @@ def validate(graph):
                                       % (label, j))
 
         elif ntype == "chamfer":
-            # Same hybrid edge anchors as fillet (IR-ADR-008). Two modes: distance_angle
-            # (setback D1 + angle in RADIANS, C4) and distance_distance (D1 + D2, directional).
             ctype = node.get("chamfer_type", "distance_angle")
             if ctype not in CHAMFER_TYPES:
                 errors.append("%s: 'chamfer_type' must be one of %s (got %r)."
@@ -331,14 +346,114 @@ def validate(graph):
             if node.get("flip") is not None and not isinstance(node.get("flip"), bool):
                 errors.append("%s: 'flip' must be a boolean (distance_distance side swap)." % label)
             edges = node.get("edges")
-            if not isinstance(edges, list) or len(edges) == 0:
-                errors.append("%s: 'edges' must be a non-empty array of edge anchors "
-                              "({near:[x,y,z], hint?})." % label)
+            ef = node.get("edge_filter")
+            if ef is not None:
+                if not isinstance(ef, dict):
+                    errors.append("%s: 'edge_filter' must be an object." % label)
+            elif not isinstance(edges, list) or len(edges) == 0:
+                errors.append("%s: 'edges' (non-empty array of edge anchors) or 'edge_filter' is required." % label)
             else:
                 for j, e in enumerate(edges):
                     if not isinstance(e, dict) or not _is_point3(e.get("near")):
                         errors.append("%s.edges[%d]: 'near' must be a 3D point [x, y, z] in meters."
                                       % (label, j))
+
+        elif ntype == "cosmetic_thread":
+            if not _is_pos_number(node.get("diameter")):
+                errors.append("%s: 'diameter' must be a positive number (meters)." % label)
+            ec = node.get("end_condition", "blind")
+            if ec not in COSMETIC_THREAD_ENDS:
+                errors.append("%s: 'end_condition' must be one of %s (got %r)."
+                              % (label, sorted(COSMETIC_THREAD_ENDS), ec))
+            if ec == "blind" and not _is_pos_number(node.get("depth")):
+                errors.append("%s: 'depth' must be a positive number (meters) when end_condition is 'blind'." % label)
+            edges = node.get("edges")
+            if not isinstance(edges, list) or len(edges) == 0:
+                errors.append("%s: 'edges' must be a non-empty array of edge anchors ({near:[x,y,z], hint?})." % label)
+            else:
+                for j, e in enumerate(edges):
+                    if not isinstance(e, dict) or not _is_point3(e.get("near")):
+                        errors.append("%s.edges[%d]: 'near' must be a 3D point [x, y, z] in meters."
+                                      % (label, j))
+
+        elif ntype == "hole_wizard":
+            ref = node.get("ref") or {}
+            face_ref = ref.get("face")
+            if not isinstance(face_ref, dict) or not _is_point3(face_ref.get("near")):
+                errors.append("%s: ref.face must be {near:[x,y,z], hint?} (a 3D point on the target planar face)." % label)
+            pts = node.get("points")
+            if not isinstance(pts, list) or len(pts) == 0:
+                errors.append("%s: 'points' must be a non-empty array of 3D points [[x,y,z], ...]." % label)
+            else:
+                for j, pt in enumerate(pts):
+                    if not _is_point3(pt):
+                        errors.append("%s.points[%d]: must be a 3D point [x, y, z] in meters." % (label, j))
+            ht = node.get("hole_type", "tap")
+            if ht not in HOLE_WIZARD_TYPES:
+                errors.append("%s: 'hole_type' must be one of %s (got %r)."
+                              % (label, sorted(HOLE_WIZARD_TYPES), ht))
+            std = node.get("standard", "iso")
+            if std not in HOLE_WIZARD_STANDARDS:
+                errors.append("%s: 'standard' must be one of %s (got %r)."
+                              % (label, sorted(HOLE_WIZARD_STANDARDS), std))
+            if not isinstance(node.get("size"), str) or not node.get("size").strip():
+                errors.append("%s: 'size' (non-empty string, e.g. 'M12') is required." % label)
+            ec = node.get("end_condition", "blind")
+            if ec not in HOLE_WIZARD_ENDS:
+                errors.append("%s: 'end_condition' must be one of %s (got %r)."
+                              % (label, sorted(HOLE_WIZARD_ENDS), ec))
+            ct = node.get("cosmetic_thread")
+            if ct is not None and ct not in COSMETIC_THREAD_MODES:
+                errors.append("%s: 'cosmetic_thread' must be one of %s (got %r)."
+                              % (label, sorted(COSMETIC_THREAD_MODES), ct))
+            for k in ("depth", "diameter", "thread_depth", "cbore_diameter", "cbore_depth", "csink_diameter", "csink_angle"):
+                if node.get(k) is not None and not _is_pos_number(node.get(k)):
+                    errors.append("%s: '%s' must be a positive number when present." % (label, k))
+            if node.get("reverse") is not None and not isinstance(node.get("reverse"), bool):
+                errors.append("%s: 'reverse' must be a boolean when present." % label)
+
+        elif ntype == "shell":
+            if not _is_pos_number(node.get("thickness")):
+                errors.append("%s: 'thickness' must be a positive number (meters)." % label)
+            faces = node.get("faces")
+            if faces is not None:
+                if not isinstance(faces, list):
+                    errors.append("%s: 'faces' must be an array of face anchors ({near:[x,y,z]})." % label)
+                else:
+                    for j, fa in enumerate(faces):
+                        if not isinstance(fa, dict) or not _is_point3(fa.get("near")):
+                            errors.append("%s.faces[%d]: 'near' must be a 3D point [x, y, z] in meters." % (label, j))
+            if node.get("outward") is not None and not isinstance(node.get("outward"), bool):
+                errors.append("%s: 'outward' must be a boolean." % label)
+
+        elif ntype == "draft":
+            ang = node.get("angle")
+            if not _is_pos_number(ang) or ang >= 1.5707964:
+                errors.append("%s: 'angle' must be in (0, pi/2) RADIANS." % label)
+            neutral = node.get("neutral")
+            if not isinstance(neutral, dict) or (
+                neutral.get("datum") not in DATUMS
+                and not (isinstance(neutral.get("face"), dict) and _is_point3(neutral["face"].get("near")))
+            ):
+                errors.append("%s: 'neutral' must be {datum: 'front'|'top'|'right'} or {face: {near:[x,y,z]}}." % label)
+            faces = node.get("faces")
+            if not isinstance(faces, list) or len(faces) == 0:
+                errors.append("%s: 'faces' must be a non-empty array of face anchors ({near:[x,y,z]})." % label)
+            else:
+                for j, fa in enumerate(faces):
+                    if not isinstance(fa, dict) or not _is_point3(fa.get("near")):
+                        errors.append("%s.faces[%d]: 'near' must be a 3D point [x, y, z] in meters." % (label, j))
+
+        elif ntype == "thread":
+            edge = node.get("edge")
+            if not isinstance(edge, dict) or not _is_point3(edge.get("near")):
+                errors.append("%s: 'edge' must be {near:[x,y,z], hint?} (circular starting edge)." % label)
+            if not isinstance(node.get("size"), str) or not node.get("size").strip():
+                errors.append("%s: 'size' (non-empty string, e.g. 'M12x1.75') is required." % label)
+            if node.get("depth") is not None and not _is_pos_number(node.get("depth")):
+                errors.append("%s: 'depth' must be a positive number (meters)." % label)
+            if node.get("revolutions") is not None and not _is_pos_number(node.get("revolutions")):
+                errors.append("%s: 'revolutions' must be a positive number." % label)
 
         elif ntype == "sheet_metal":
             # Base flange: consumes the ACTIVE sketch, so it must immediately follow its sketch
@@ -530,11 +645,7 @@ def validate(graph):
                         if anchor.get("radius") is not None and not _is_pos_number(anchor.get("radius")):
                             errors.append("%s: anchor.radius must be a positive number when present." % swhere)
 
-        elif ntype == "loft":
-            # Multi-profile boss loft. Unlike extrude/revolve/rib, the profile sketches are
-            # selected BY NAME (not the active sketch), so they need NOT immediately precede the
-            # loft — they only need to be EARLIER sketch nodes (the compiler threads each one's
-            # runtime name). >= 2 profiles, in loft order.
+        elif ntype in ("loft", "surface_loft"):
             profiles = node.get("profiles")
             if not isinstance(profiles, list) or len(profiles) < 2:
                 errors.append("%s: 'profiles' must be an array of >= 2 sketch node ids "
@@ -543,8 +654,41 @@ def validate(graph):
                 for pid in profiles:
                     if not isinstance(pid, str) or not pid:
                         errors.append("%s: each profile must be a sketch node id (non-empty string)." % label)
-                    elif seen.get(pid) != "sketch":
+                    elif seen.get(pid) not in ("sketch", "sketch_3d"):
                         errors.append("%s: profile '%s' must reference an earlier sketch node." % (label, pid))
+            guides = node.get("guide_curves")
+            if guides is not None:
+                if not isinstance(guides, list):
+                    errors.append("%s: 'guide_curves' must be an array of sketch/sketch_3d/helix node ids." % label)
+                else:
+                    for gid in guides:
+                        if not isinstance(gid, str) or seen.get(gid) not in ("sketch", "sketch_3d", "helix"):
+                            errors.append("%s: guide_curve '%s' must reference an earlier sketch/sketch_3d/helix node." % (label, gid))
+
+        elif ntype == "sketch_3d":
+            segs = node.get("segments")
+            if not isinstance(segs, list) or len(segs) == 0:
+                errors.append("%s: 'segments' must be a non-empty array of 3D entities (line, spline, arc_3pt)." % label)
+
+        elif ntype == "thicken":
+            if not _is_pos_number(node.get("thickness")):
+                errors.append("%s: 'thickness' must be a positive number (meters)." % label)
+            side = node.get("side", "both")
+            if side not in ("side1", "side2", "both"):
+                errors.append("%s: 'side' must be 'side1', 'side2', or 'both'." % label)
+
+        elif ntype == "helix":
+            sk = node.get("sketch")
+            if sk is not None and seen.get(sk) != "sketch":
+                errors.append("%s: 'sketch' must reference an earlier sketch node (got '%s')." % (label, sk))
+            db = node.get("defined_by", "pitch_rev")
+            if db not in ("pitch_rev", "height_rev", "height_pitch", "spiral"):
+                errors.append("%s: 'defined_by' must be pitch_rev|height_rev|height_pitch|spiral." % label)
+
+        elif ntype == "combine":
+            op = node.get("operation", "add")
+            if op not in ("add", "subtract", "common"):
+                errors.append("%s: 'operation' must be 'add', 'subtract', or 'common'." % label)
 
         if nid:
             seen[nid] = ntype
