@@ -38,6 +38,7 @@ ANCHOR_KINDS_EDGE = frozenset(("line", "circle"))
 ANCHOR_KINDS = ANCHOR_KINDS_FACE | ANCHOR_KINDS_EDGE
 NODE_TYPES = frozenset(("box", "sketch", "sketch_3d", "extrude", "revolve", "sweep", "rib", "hole", "fillet",
                         "chamfer", "loft", "surface_loft", "thicken", "helix", "combine",
+                        "boundary", "surface_edit", "direct_edit_face",
                         "linear_pattern", "circular_pattern", "sheet_metal",
                         "sketched_bend", "mirror", "edge_flange", "cosmetic_thread", "hole_wizard",
                         "shell", "draft", "thread")) \
@@ -58,6 +59,7 @@ BODY_PRODUCERS = frozenset(("box", "extrude", "revolve", "sweep"))  # node types
 # producers too: a grid composes as a pattern OF a pattern (the D2-less linear tool).
 FEATURE_PRODUCERS = frozenset(("box", "extrude", "revolve", "sweep", "rib", "hole", "fillet", "chamfer",
                                "loft", "surface_loft", "thicken", "helix", "combine",
+                               "boundary", "surface_edit", "direct_edit_face",
                                "linear_pattern", "circular_pattern", "sheet_metal",
                                "sketched_bend", "mirror", "edge_flange", "cosmetic_thread", "hole_wizard",
                                "shell", "draft", "thread"))
@@ -689,6 +691,43 @@ def validate(graph):
             op = node.get("operation", "add")
             if op not in ("add", "subtract", "common"):
                 errors.append("%s: 'operation' must be 'add', 'subtract', or 'common'." % label)
+
+        elif ntype == "boundary":
+            op = node.get("operation", "boss")
+            if op not in ("boss", "cut", "surface"):
+                errors.append("%s: 'operation' must be 'boss', 'cut', or 'surface'." % label)
+            d1 = node.get("direction1")
+            if not isinstance(d1, list) or len(d1) < 2:
+                errors.append("%s: 'direction1' must be an array of >= 2 sketch/sketch_3d node ids." % label)
+            else:
+                for pid in d1:
+                    if not isinstance(pid, str) or seen.get(pid) not in ("sketch", "sketch_3d", "helix"):
+                        errors.append("%s: direction1 '%s' must reference an earlier sketch/sketch_3d/helix node." % (label, pid))
+            d2 = node.get("direction2")
+            if d2 is not None:
+                if not isinstance(d2, list):
+                    errors.append("%s: 'direction2' must be an array of sketch/sketch_3d/helix node ids." % label)
+                else:
+                    for gid in d2:
+                        if not isinstance(gid, str) or seen.get(gid) not in ("sketch", "sketch_3d", "helix"):
+                            errors.append("%s: direction2 '%s' must reference an earlier sketch/sketch_3d/helix node." % (label, gid))
+
+        elif ntype == "surface_edit":
+            op = node.get("operation")
+            if op not in ("knit", "offset", "fill"):
+                errors.append("%s: 'operation' must be 'knit', 'offset', or 'fill'." % label)
+
+        elif ntype == "direct_edit_face":
+            op = node.get("operation")
+            if op not in ("offset", "translate", "rotate", "delete_only", "delete_patch", "delete_fill", "delete_fill_tangent"):
+                errors.append("%s: 'operation' unsupported." % label)
+            faces = node.get("faces")
+            if not isinstance(faces, list) or len(faces) == 0:
+                errors.append("%s: 'faces' must be a non-empty array of face anchors {near:[x,y,z]}." % label)
+            else:
+                for fi, fa in enumerate(faces):
+                    if not isinstance(fa, dict) or not _is_point3(fa.get("near")):
+                        errors.append("%s: faces[%d] must be {near:[x,y,z]}." % (label, fi))
 
         if nid:
             seen[nid] = ntype

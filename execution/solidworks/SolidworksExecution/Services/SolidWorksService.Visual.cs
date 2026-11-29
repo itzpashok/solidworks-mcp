@@ -340,7 +340,7 @@ namespace SolidworksExecution.Services
                             svd.FirstOffset = sectionOffset;
                             svd.FirstReverseDirection = sectionFlip;
                             svd.ShowSectionCap = true;
-                            svd.GraphicsOnlySection = true;
+                            svd.GraphicsOnlySection = false; // allows RemoveSectionView() to reliably deactivate in SW 2025
                             svd.Redraw = true;
                             sectionApplied = mvm.CreateSectionView(svd as SectionViewData);
                         }
@@ -356,11 +356,15 @@ namespace SolidworksExecution.Services
                             mv.RotateAboutCenter(pitchDeg * Math.PI / 180.0, yawDeg * Math.PI / 180.0);
                     }
 
-                    // Optional display mode switch
+                    // Optional display mode switch (empirically verified on SW 2025: 1=Wireframe, 2=HLR, 3=HLV, 4=Shaded, 7=ShadedWithEdges)
+                    var activeMv = modelDoc.ActiveView as IModelView;
                     switch (displayMode)
                     {
                         case "keep":         break;
-                        case "shaded_edges": modelDoc.ViewDisplayFaceted(); break;
+                        case "shaded_edges":
+                            modelDoc.ViewDisplayShaded();
+                            if (activeMv != null) activeMv.DisplayMode = 7; // Crisp B-Rep Shaded With Edges (no triangles)
+                            break;
                         case "shaded":       modelDoc.ViewDisplayShaded(); break;
                         case "hlr":          modelDoc.ViewDisplayHiddenremoved(); break;
                         case "hlv":          modelDoc.ViewDisplayHiddengreyed(); break;
@@ -437,6 +441,17 @@ namespace SolidworksExecution.Services
 
                 var fi = new FileInfo(filePath);
 
+                var resultGeo = new Dictionary<string, object>
+                {
+                    ["file_path"] = filePath,
+                    ["view"] = view,
+                    ["display_mode"] = displayMode,
+                    ["section_plane"] = sectionApplied ? sectionPlane : "",
+                    ["width"] = width,
+                    ["height"] = height,
+                    ["bytes"] = fi.Length
+                };
+
                 // Read-only — does NOT bump state_version
                 return new ExecutionResponse
                 {
@@ -453,16 +468,7 @@ namespace SolidworksExecution.Services
                         Features = new List<string> { filePath, $"view={view}", $"section={(sectionApplied ? sectionPlane : "none")}", $"size={width}x{height}", $"bytes={fi.Length}" },
                         Dimensions = new List<string>()
                     },
-                    ResultGeometry = new Dictionary<string, object>
-                    {
-                        ["file_path"] = filePath,
-                        ["view"] = view,
-                        ["display_mode"] = displayMode,
-                        ["section_plane"] = sectionApplied ? sectionPlane : "",
-                        ["width"] = width,
-                        ["height"] = height,
-                        ["bytes"] = fi.Length
-                    },
+                    ResultGeometry = resultGeo,
                     Error = null
                 };
             }
@@ -475,6 +481,252 @@ namespace SolidworksExecution.Services
             {
                 return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
                     "SCREENSHOT_ERROR", $"Error during screenshot: {ex.Message}");
+            }
+        }
+
+        // =========================================================================
+        // Tool: capture_orthographic_sheet (2x2 Front + Top + Section + Iso PNG)
+        // =========================================================================
+        public ExecutionResponse CaptureOrthographicSheet(ToolRequest request)
+        {
+            if (_guard.IsDuplicate(request.OperationId))
+                return _guard.GetDuplicate(request.OperationId);
+
+            if (!_guard.IsStateVersionValid(request.StateVersion))
+                return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                    "INVALID_STATE_VERSION", "Incoming state_version does not match current state.");
+
+            if (!EnsureConnected())
+                return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                    "COM_ATTACH_FAILED", "SolidWorks process not found or COM not registered.");
+
+            try
+            {
+                var p = request.Params as JObject;
+                string filePath = p?.Value<string>("output_path") ?? "";
+                if (string.IsNullOrWhiteSpace(filePath))
+                    filePath = p?.Value<string>("file_path") ?? "";
+                string sectionPlane = p?.Value<string>("section_plane") ?? "right";
+                double sectionOffset = p?.Value<double?>("section_offset") ?? 0.0;
+                bool sectionFlip = p?.Value<bool?>("section_flip") ?? false;
+                string orthoMode = (p?.Value<string>("ortho_display_mode") ?? "hlv").Trim().ToLowerInvariant();
+                int panelW = p?.Value<int?>("panel_width") ?? 800;
+                int panelH = p?.Value<int?>("panel_height") ?? 600;
+                if (panelW < 200) panelW = 200;
+                if (panelH < 150) panelH = 150;
+
+                var modelDoc = _solidWorks.IActiveDoc2 as IModelDoc2;
+                if (modelDoc == null)
+                    return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                        "NO_ACTIVE_DOCUMENT", "No active document found in SolidWorks.");
+
+                if (string.IsNullOrWhiteSpace(filePath))
+                {
+                    string dir = Path.Combine(Path.GetTempPath(), "solidpilot_screenshots");
+                    Directory.CreateDirectory(dir);
+                    filePath = Path.Combine(dir, $"sw_sheet_{DateTime.Now:yyyyMMdd_HHmmss_fff}.png");
+                }
+                else
+                {
+                    string parent = Path.GetDirectoryName(filePath);
+                    if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+                }
+
+                // Determine section camera view matching section plane
+                int secViewId = 4; // right
+                string secLower = sectionPlane.Trim().ToLowerInvariant();
+                if (secLower.StartsWith("front") || secLower == "спереди") secViewId = 1;
+                else if (secLower.StartsWith("top") || secLower == "сверху") secViewId = 5;
+
+                var mvm = modelDoc.ModelViewManager;
+                var mv = modelDoc.ActiveView as IModelView;
+                int prevDisp = mv != null ? mv.DisplayMode : 7;
+                bool prevOrigins = false, prevPlanes = false, prevAxes = false, prevSketches = false;
+                bool toggledDisplay = false;
+                var tmpFiles = new List<string>();
+
+                // Capture helper for one panel
+                Func<int, string, bool, string> snapPanel = (viewId, modeStr, doSection) =>
+                {
+                    bool secOn = false;
+                    try
+                    {
+                        if (doSection && !string.IsNullOrWhiteSpace(sectionPlane))
+                        {
+                            var pf = FindPlaneFeature(modelDoc, sectionPlane);
+                            if (pf != null)
+                            {
+                                var svd = mvm.CreateSectionViewData() as ISectionViewData;
+                                if (svd != null)
+                                {
+                                    svd.FirstPlane = pf;
+                                    svd.FirstOffset = sectionOffset;
+                                    svd.FirstReverseDirection = sectionFlip;
+                                    svd.ShowSectionCap = true;
+                                    svd.GraphicsOnlySection = false;
+                                    svd.Redraw = true;
+                                    secOn = mvm.CreateSectionView(svd as SectionViewData);
+                                }
+                            }
+                        }
+                        modelDoc.ShowNamedView2("", viewId);
+                        var curMv = modelDoc.ActiveView as IModelView;
+                        if (modeStr == "hlr") modelDoc.ViewDisplayHiddenremoved();
+                        else if (modeStr == "hlv") modelDoc.ViewDisplayHiddengreyed();
+                        else if (modeStr == "shaded") modelDoc.ViewDisplayShaded();
+                        else if (modeStr == "shaded_edges")
+                        {
+                            modelDoc.ViewDisplayShaded();
+                            if (curMv != null) curMv.DisplayMode = 7;
+                        }
+                        modelDoc.ViewZoomtofit2();
+                        modelDoc.ClearSelection2(true);
+                        modelDoc.GraphicsRedraw2();
+                        string bmp = Path.Combine(Path.GetTempPath(), $"sw_p_{Guid.NewGuid():N}.bmp");
+                        tmpFiles.Add(bmp);
+                        modelDoc.SaveBMP(bmp, panelW, panelH);
+                        return bmp;
+                    }
+                    finally
+                    {
+                        if (secOn)
+                        {
+                            try { mvm.RemoveSectionView(); } catch { }
+                            try { modelDoc.GraphicsRedraw2(); } catch { }
+                        }
+                    }
+                };
+
+                try
+                {
+                    try
+                    {
+                        prevOrigins  = modelDoc.GetUserPreferenceToggle(6);
+                        prevPlanes   = modelDoc.GetUserPreferenceToggle(5);
+                        prevAxes     = modelDoc.GetUserPreferenceToggle(4);
+                        prevSketches = modelDoc.GetUserPreferenceToggle(196);
+                        modelDoc.SetUserPreferenceToggle(6, false);
+                        modelDoc.SetUserPreferenceToggle(5, false);
+                        modelDoc.SetUserPreferenceToggle(4, false);
+                        modelDoc.SetUserPreferenceToggle(196, false);
+                        toggledDisplay = true;
+                    }
+                    catch { }
+
+                    string bmpFront = snapPanel(1, orthoMode, false);
+                    string bmpTop   = snapPanel(5, orthoMode, false);
+                    string bmpSec   = snapPanel(secViewId, "shaded_edges", true);
+                    string bmpIso   = snapPanel(7, "shaded", false);
+
+                    // Compute BBox text for title footer
+                    string footer = modelDoc.GetTitle();
+                    if (modelDoc is IPartDoc partDoc)
+                    {
+                        double[] b = ComputeTightSolidBBox(partDoc) ?? (partDoc.GetPartBox(true) as double[]);
+                        if (b != null && b.Length >= 6)
+                        {
+                            footer += string.Format(CultureInfo.InvariantCulture,
+                                "  |  BBox: {0:F2} x {1:F2} x {2:F2} mm  |  Section: {3}",
+                                (b[3] - b[0]) * 1000.0, (b[4] - b[1]) * 1000.0, (b[5] - b[2]) * 1000.0, sectionPlane);
+                        }
+                    }
+
+                    int headerH = 28;
+                    int footerH = 34;
+                    int totalW = panelW * 2;
+                    int totalH = (panelH + headerH) * 2 + footerH;
+
+                    using (var canvas = new Bitmap(totalW, totalH))
+                    using (var g = Graphics.FromImage(canvas))
+                    using (var bgBrush = new SolidBrush(Color.White))
+                    using (var hdrBrush = new SolidBrush(Color.FromArgb(240, 243, 248)))
+                    using (var txtBrush = new SolidBrush(Color.FromArgb(30, 35, 45)))
+                    using (var borderPen = new Pen(Color.FromArgb(180, 190, 205), 1))
+                    using (var font = new Font("Segoe UI", 11, FontStyle.Bold))
+                    using (var footFont = new Font("Segoe UI", 11, FontStyle.Regular))
+                    {
+                        g.FillRectangle(bgBrush, 0, 0, totalW, totalH);
+                        var panels = new[]
+                        {
+                            Tuple.Create(bmpFront, $"FRONT ({orthoMode.ToUpperInvariant()})", 0, 0),
+                            Tuple.Create(bmpTop,   $"TOP ({orthoMode.ToUpperInvariant()})",   panelW, 0),
+                            Tuple.Create(bmpSec,   $"SECTION ({sectionPlane.ToUpperInvariant()})", 0, panelH + headerH),
+                            Tuple.Create(bmpIso,   "ISOMETRIC (SHADED)", panelW, panelH + headerH),
+                        };
+
+                        foreach (var pnl in panels)
+                        {
+                            int ox = pnl.Item3, oy = pnl.Item4;
+                            g.FillRectangle(hdrBrush, ox, oy, panelW, headerH);
+                            g.DrawString(pnl.Item2, font, txtBrush, ox + 10, oy + 5);
+                            if (File.Exists(pnl.Item1))
+                            {
+                                using (var img = new Bitmap(pnl.Item1))
+                                    g.DrawImage(img, ox, oy + headerH, panelW, panelH);
+                            }
+                            g.DrawRectangle(borderPen, ox, oy, panelW - 1, panelH + headerH - 1);
+                        }
+
+                        g.FillRectangle(hdrBrush, 0, totalH - footerH, totalW, footerH);
+                        g.DrawLine(borderPen, 0, totalH - footerH, totalW, totalH - footerH);
+                        g.DrawString(footer, footFont, txtBrush, 12, totalH - footerH + 7);
+
+                        canvas.Save(filePath, ImageFormat.Png);
+                    }
+                }
+                finally
+                {
+                    if (mv != null) { try { mv.DisplayMode = prevDisp; } catch { } }
+                    if (toggledDisplay)
+                    {
+                        try
+                        {
+                            modelDoc.SetUserPreferenceToggle(6, prevOrigins);
+                            modelDoc.SetUserPreferenceToggle(5, prevPlanes);
+                            modelDoc.SetUserPreferenceToggle(4, prevAxes);
+                            modelDoc.SetUserPreferenceToggle(196, prevSketches);
+                        }
+                        catch { }
+                    }
+                    foreach (var f in tmpFiles) { try { if (File.Exists(f)) File.Delete(f); } catch { } }
+                    try { modelDoc.GraphicsRedraw2(); } catch { }
+                }
+
+                var fi = new FileInfo(filePath);
+                return new ExecutionResponse
+                {
+                    OperationId = request.OperationId,
+                    Status = "COMPLETED",
+                    Verified = true,
+                    StateVersion = _guard.GetCurrentStateVersion(),
+                    CadState = new CadState
+                    {
+                        StateVersion = _guard.GetCurrentStateVersion(),
+                        ActiveDocument = modelDoc.GetTitle(),
+                        DocumentType = "PART",
+                        ActiveSketch = null,
+                        Features = new List<string> { filePath, $"sheet={panelW * 2}x{(panelH + 28) * 2 + 34}", $"section={sectionPlane}", $"bytes={fi.Length}" },
+                        Dimensions = new List<string>()
+                    },
+                    ResultGeometry = new Dictionary<string, object>
+                    {
+                        ["file_path"] = filePath,
+                        ["section_plane"] = sectionPlane,
+                        ["ortho_display_mode"] = orthoMode,
+                        ["width"] = panelW * 2,
+                        ["height"] = (panelH + 28) * 2 + 34,
+                        ["bytes"] = fi.Length
+                    },
+                    Error = null
+                };
+            }
+            catch (COMException ex)
+            {
+                return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(), "COM_ERROR", ex.Message);
+            }
+            catch (Exception ex)
+            {
+                return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(), "ORTHO_SHEET_ERROR", ex.Message);
             }
         }
 

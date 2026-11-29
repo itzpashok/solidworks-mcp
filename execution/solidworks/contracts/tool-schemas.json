@@ -852,14 +852,15 @@
     "output": "-> execution-response.json - result_geometry = {healthy, solid_bodies, surface_bodies, error_count, warning_count, body_fault_count, errors, warnings, body_faults}"
   },
   "replace_sketch_geometry": {
-    "description": "Replaces all entities inside an existing 2D sketch in-place and rebuilds the part.",
+    "description": "Replaces entities inside an existing 2D sketch in-place and rebuilds the part.",
     "input": {
       "operation_id": "string (required)",
       "state_version": "integer (required)",
       "params": {
         "sketch_name": "string (required: exact sketch feature name)",
         "segments": "string (required JSON array of sketch entities)",
-        "rebuild": "boolean (optional, default true)"
+        "rebuild": "boolean (optional, default true)",
+        "preserve_centerlines": "boolean (optional, default false - keep construction/centerline segments for Revolve axes)"
       }
     },
     "output": "-> execution-response.json"
@@ -923,6 +924,155 @@
         "operation": "string (optional, default 'add': 'add' | 'subtract' | 'common')",
         "main_body_index": "integer (optional, default 0 for subtract)",
         "body_indices": "string (optional JSON array of body indices; empty = all bodies)"
+      }
+    },
+    "output": "-> execution-response.json"
+  },
+  "measure_geometry": {
+    "description": "Precision SolidWorks ruler (IMeasure entity distance/angle/diameter + RayIntersections wall thickness). Read-only.",
+    "input": {
+      "operation_id": "string (required)",
+      "state_version": "integer (required)",
+      "params": {
+        "mode": "string (optional, default 'entities': 'entities' | 'wall_thickness')",
+        "entity1_type": "string (optional, default 'face': 'face' | 'edge' | 'plane' | 'axis')",
+        "entity1_index": "integer (optional, default -1)",
+        "entity1_name": "string (optional plane/axis name)",
+        "entity2_type": "string (optional: '' | 'face' | 'edge' | 'plane' | 'axis')",
+        "entity2_index": "integer (optional, default -1)",
+        "entity2_name": "string (optional plane/axis name)",
+        "origin": "string (optional JSON '[x,y,z]' meters for wall_thickness ray)",
+        "direction": "string (optional JSON '[dx,dy,dz]' for wall_thickness ray)",
+        "both_directions": "boolean (optional, default true)"
+      }
+    },
+    "output": "-> execution-response.json"
+  },
+  "inspect_dimensions_summary": {
+    "description": "Extracts complete drawing-verification passport of finished 3D body (bbox, cylinders boss/hole, X/Y/Z planar levels, fillet tori, cones, optional PASS/FAIL checks). Read-only.",
+    "input": {
+      "operation_id": "string (required)",
+      "state_version": "integer (required)",
+      "params": {
+        "merge_tol_mm": "number (optional, default 0.05 mm)",
+        "expected_checks": "string (optional JSON array of {label, kind, expected_mm, tol_mm})"
+      }
+    },
+    "output": "-> execution-response.json"
+  },
+  "capture_orthographic_sheet": {
+    "description": "Captures a 2x2 engineering verification PNG (Front + Top + Section View + Isometric) with headers and BBox footer. Read-only.",
+    "input": {
+      "operation_id": "string (required)",
+      "state_version": "integer (required)",
+      "params": {
+        "output_path": "string (optional PNG path)",
+        "file_path": "string (optional alias for output_path)",
+        "section_plane": "string (optional, default 'right')",
+        "section_offset": "number (optional meters)",
+        "section_flip": "boolean (optional, default false)",
+        "ortho_display_mode": "string (optional, default 'hlv': 'hlv' | 'hlr' | 'shaded_edges' | 'shaded')",
+        "panel_width": "integer (optional, default 800)",
+        "panel_height": "integer (optional, default 600)"
+      }
+    },
+    "output": "-> execution-response.json"
+  },
+  "manage_equations": {
+    "description": "Lists, sets, batch-sets, or deletes SolidWorks Global Variables and Equations.",
+    "input": {
+      "operation_id": "string (required)",
+      "state_version": "integer (required)",
+      "params": {
+        "action": "string (optional, default 'list': 'list' | 'set' | 'batch_set' | 'delete')",
+        "name": "string (optional variable/dimension name)",
+        "expression": "string (optional RHS expression, e.g. '150mm')",
+        "equations": "string (optional JSON array of {name, expression} for batch_set)",
+        "index": "integer (optional index for delete)",
+        "rebuild": "boolean (optional, default true)"
+      }
+    },
+    "output": "-> execution-response.json"
+  },
+  "manage_configurations": {
+    "description": "Lists, adds, activates, or deletes configurations in the active Part or Assembly.",
+    "input": {
+      "operation_id": "string (required)",
+      "state_version": "integer (required)",
+      "params": {
+        "action": "string (optional, default 'list': 'list' | 'add' | 'activate' | 'delete')",
+        "name": "string (optional configuration name)",
+        "comment": "string (optional comment)",
+        "description": "string (optional description)",
+        "parent_name": "string (optional parent configuration name)"
+      }
+    },
+    "output": "-> execution-response.json"
+  },
+  "check_interference": {
+    "description": "Runs SolidWorks Interference Detection on the active Assembly (.SLDASM). Read-only.",
+    "input": {
+      "operation_id": "string (required)",
+      "state_version": "integer (required)",
+      "params": {
+        "treat_coincidence": "boolean (optional, default false)",
+        "include_multibody": "boolean (optional, default true)",
+        "treat_subassemblies_as_components": "boolean (optional, default false)",
+        "ignore_hidden": "boolean (optional, default true)"
+      }
+    },
+    "output": "-> execution-response.json"
+  },
+  "boundary_feature": {
+    "description": "Creates a Boundary Boss, Cut, or Surface feature (InsertNetBlend2).",
+    "input": {
+      "operation_id": "string (required)",
+      "state_version": "integer (required)",
+      "params": {
+        "direction1_sketches": "string (required JSON array of >= 2 sketch/curve names)",
+        "operation": "string (optional, default 'boss': 'boss' | 'cut' | 'surface')",
+        "direction2_sketches": "string (optional JSON array of guide curve names)",
+        "merge": "boolean (optional, default true)",
+        "thin_thickness": "number (optional >= 0 meters)",
+        "reverse_thin": "boolean (optional, default false)"
+      }
+    },
+    "output": "-> execution-response.json"
+  },
+  "surface_edit": {
+    "description": "Surface modeling edits: knit, offset, or fill surface.",
+    "input": {
+      "operation_id": "string (required)",
+      "state_version": "integer (required)",
+      "params": {
+        "operation": "string (required: 'knit' | 'offset' | 'fill')",
+        "face_indices": "string (optional JSON array of face indices for offset)",
+        "edge_indices": "string (optional JSON array of edge indices for fill)",
+        "surface_body_indices": "string (optional JSON array of surface body indices for knit)",
+        "distance": "number (optional >= 0 meters for offset)",
+        "reverse": "boolean (optional, default false)",
+        "try_form_solid": "boolean (optional, default true)",
+        "merge_entities": "boolean (optional, default true)",
+        "tolerance": "number (optional > 0 meters for knit)",
+        "sketch_name": "string (optional closed sketch name for fill)"
+      }
+    },
+    "output": "-> execution-response.json"
+  },
+  "direct_edit_face": {
+    "description": "Direct-edit faces on native or imported bodies (Move Face offset/translate/rotate and Delete Face).",
+    "input": {
+      "operation_id": "string (required)",
+      "state_version": "integer (required)",
+      "params": {
+        "operation": "string (required: 'offset' | 'translate' | 'rotate' | 'delete_only' | 'delete_patch' | 'delete_fill' | 'delete_fill_tangent')",
+        "face_indices": "string (required JSON array of face indices)",
+        "distance": "number (optional meters for offset)",
+        "angle_deg": "number (optional degrees for rotate)",
+        "reverse": "boolean (optional, default false)",
+        "translation": "string (optional JSON '[dx,dy,dz]' meters)",
+        "rotation_axis": "string (optional JSON '[ax,ay,az]')",
+        "rotation_origin": "string (optional JSON '[ox,oy,oz]', default '[0,0,0]')"
       }
     },
     "output": "-> execution-response.json"

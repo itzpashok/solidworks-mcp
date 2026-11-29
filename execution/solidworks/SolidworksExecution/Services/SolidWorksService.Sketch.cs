@@ -1029,6 +1029,7 @@ namespace SolidworksExecution.Services
                         "MISSING_PARAMETER", "segments (non-empty JSON array of sketch entities) is required.");
 
                 bool rebuild = p?.Value<bool?>("rebuild") ?? true;
+                bool preserveCenterlines = p?.Value<bool?>("preserve_centerlines") ?? false;
 
                 var modelDoc = _solidWorks.IActiveDoc2 as IModelDoc2;
                 if (modelDoc == null)
@@ -1049,8 +1050,9 @@ namespace SolidworksExecution.Services
                     return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
                         "SKETCH_EDIT_FAILED", $"Failed to enter edit mode for sketch '{sketchName}'.");
 
-                // Delete all existing segments in this sketch cleanly
+                // Delete existing segments cleanly (optionally preserving construction/centerline segments for Revolve/RevCut axes!)
                 int deleted = 0;
+                int preserved = 0;
                 var existing = activeSketch.GetSketchSegments() as object[];
                 if (existing != null && existing.Length > 0)
                 {
@@ -1060,6 +1062,11 @@ namespace SolidworksExecution.Services
                     {
                         var seg = obj as ISketchSegment;
                         if (seg == null) continue;
+                        if (preserveCenterlines && seg.ConstructionGeometry)
+                        {
+                            preserved++;
+                            continue;
+                        }
                         if (seg.Select4(!first, null))
                         {
                             first = false;
@@ -1070,20 +1077,23 @@ namespace SolidworksExecution.Services
                         modelDoc.EditDelete();
                 }
 
-                // Also clean up any orphan sketch points left behind
-                var pts = activeSketch.GetSketchPoints2() as object[];
-                if (pts != null && pts.Length > 0)
+                // Clean up orphan sketch points ONLY when not preserving centerlines (deleting endpoints can delete the centerline)
+                if (!preserveCenterlines)
                 {
-                    modelDoc.ClearSelection2(true);
-                    bool first = true;
-                    foreach (var obj in pts)
+                    var pts = activeSketch.GetSketchPoints2() as object[];
+                    if (pts != null && pts.Length > 0)
                     {
-                        var sp = obj as ISketchPoint;
-                        if (sp == null) continue;
-                        if (sp.Select4(!first, null)) first = false;
+                        modelDoc.ClearSelection2(true);
+                        bool first = true;
+                        foreach (var obj in pts)
+                        {
+                            var sp = obj as ISketchPoint;
+                            if (sp == null) continue;
+                            if (sp.Select4(!first, null)) first = false;
+                        }
+                        if (!first)
+                            modelDoc.EditDelete();
                     }
-                    if (!first)
-                        modelDoc.EditDelete();
                 }
 
                 // Recreate segments in a single AddToDB bracket
@@ -1127,6 +1137,7 @@ namespace SolidworksExecution.Services
                 {
                     ["sketch_name"] = sketchName,
                     ["deleted"] = deleted,
+                    ["preserved_centerlines"] = preserved,
                     ["created"] = created,
                     ["healthy"] = health.Value<bool>("healthy"),
                     ["error_count"] = health.Value<int>("error_count")

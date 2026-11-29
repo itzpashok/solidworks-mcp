@@ -1615,6 +1615,36 @@ def test_helix_sweep_thin_extrude_and_edge_filter_fillet():
     assert fillet_call["edge_indices"] == "[43]"
 
 
+def test_boundary_surface_edit_and_direct_edit_face():
+    faces = [
+        {"i": 0, "planar": True, "normal": [0, 1, 0], "point": [0, 0.03, 0], "area": 0.0025},
+        {"i": 1, "planar": True, "normal": [0, -1, 0], "point": [0, 0.0, 0], "area": 0.0025},
+    ]
+    g = {
+        "schema_version": "0.7.2-draft", "units": "meters",
+        "nodes": [
+            {"id": "s1", "type": "sketch", "ref": {"datum": "top"},
+             "profile": [{"kind": "circle", "diameter": 0.05}]},
+            {"id": "s2", "type": "sketch", "ref": {"datum": "top", "offset": 0.03},
+             "profile": [{"kind": "circle", "diameter": 0.03}]},
+            {"id": "bnd1", "type": "boundary", "operation": "boss", "direction1": ["s1", "s2"]},
+            {"id": "se1", "type": "surface_edit", "operation": "offset",
+             "faces": [{"near": [0, 0.03, 0]}], "distance": 0.002},
+            {"id": "de1", "type": "direct_edit_face", "operation": "offset",
+             "faces": [{"near": [0, 0.03, 0]}], "distance": 0.01},
+        ],
+    }
+    port = FakePort(faces=json.dumps({"faces": faces}))
+    r = compile_and_run(port, g)
+    assert r.status == "COMPLETED", r.to_dict()
+    tools = _tools(port)
+    assert "boundary_feature" in tools
+    assert "surface_edit" in tools
+    assert "direct_edit_face" in tools
+    de_call = [p for t, p in port.calls if t == "direct_edit_face"][0]
+    assert de_call["operation"] == "offset" and de_call["face_indices"] == "[0]" and de_call["distance"] == 0.01
+
+
 _TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
 
 

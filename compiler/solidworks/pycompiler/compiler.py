@@ -352,6 +352,27 @@ def _plan_node(port, node, state_version, node_features):
         return lowering.lower_helix(node, sketch_name=sk_name)
     if ntype == "combine":
         return lowering.lower_combine(node)
+    if ntype == "boundary":
+        d1_names = [node_features[pid] for pid in node["direction1"]]
+        d2_names = [node_features[gid] for gid in (node.get("direction2") or [])]
+        return lowering.lower_boundary(node, d1_names, d2_names)
+    if ntype == "surface_edit":
+        face_indices = []
+        for fa in (node.get("faces") or []):
+            fi, _info = resolve_face_by_anchor(port, state_version, fa["near"], node_id=node.get("id"))
+            face_indices.append(fi)
+        edge_indices = []
+        if node.get("edges"):
+            edge_indices, _info = resolve_edges_by_anchor(port, state_version, node["edges"], node_id=node.get("id"))
+        sk_id = node.get("sketch")
+        sk_name = node_features.get(sk_id) if sk_id else None
+        return lowering.lower_surface_edit(node, face_indices=face_indices, edge_indices=edge_indices, sketch_name=sk_name)
+    if ntype == "direct_edit_face":
+        face_indices = []
+        for fa in node["faces"]:
+            fi, _info = resolve_face_by_anchor(port, state_version, fa["near"], node_id=node.get("id"))
+            face_indices.append(fi)
+        return lowering.lower_direct_edit_face(node, face_indices)
     raise FeatureError("unknown node type '%s'" % ntype, code="UNKNOWN_NODE_TYPE", node_id=node.get("id"))
 
 

@@ -64,7 +64,10 @@
       "surface_loft",
       "thicken",
       "helix",
-      "combine"
+      "combine",
+      "boundary",
+      "surface_edit",
+      "direct_edit_face"
     ],
     "assembly_node_types": [
       "component",
@@ -210,7 +213,10 @@
       "surface_loft",
       "thicken",
       "helix",
-      "combine"
+      "combine",
+      "boundary",
+      "surface_edit",
+      "direct_edit_face"
     ],
     "_grammar_note": "body_producers = node types whose body a 'hole' may reference (ref.node_face.node). feature_producers = node types that CREATE a named feature, so they are valid seeds for linear_pattern/circular_pattern/mirror (the compiler substitutes the seed's runtime feature name). Patterns are producers themselves — that is what lets a grid compose as a pattern OF a pattern.",
     "assumptions": "box centred on the datum origin ('center' -> sketch (0,0)); 'top' bound to global +Y; single body. Path-profile sketches carry EXACT 2D coordinates (from analyze_model(sketch)) — the sketch plane's 2D frame is assumed identical between original and rebuild (same datum/offset => same frame). General 3D-point->sketch-2D resolution for arbitrary faces remains P1.5 option B."

@@ -696,3 +696,49 @@ def lower_combine(node):
         "body_indices": json.dumps([int(i) for i in node["body_indices"]]) if node.get("body_indices") is not None else "",
     }
     return [Op("combine_bodies", params, "combine bodies (%s)" % params["operation"])]
+
+
+def lower_boundary(node, dir1_names, dir2_names=None):
+    """boundary -> ONE boundary_feature call."""
+    params = {
+        "operation": str(node.get("operation") or "boss"),
+        "direction1_sketches": json.dumps(list(dir1_names)),
+        "direction2_sketches": json.dumps(list(dir2_names or [])),
+        "merge": bool(node.get("merge", True)),
+        "thin_thickness": float(node.get("thin_thickness") or 0.0),
+        "reverse_thin": bool(node.get("reverse_thin", False)),
+    }
+    return [Op("boundary_feature", params, "boundary %s (%d profiles)" % (params["operation"], len(dir1_names)))]
+
+
+def lower_surface_edit(node, face_indices=None, edge_indices=None, sketch_name=None):
+    """surface_edit -> ONE surface_edit call."""
+    params = {
+        "operation": str(node["operation"]),
+        "face_indices": json.dumps([int(i) for i in (face_indices or [])]),
+        "edge_indices": json.dumps([int(i) for i in (edge_indices or [])]),
+        "surface_body_indices": json.dumps([int(i) for i in (node.get("surface_body_indices") or [])]),
+        "distance": float(node.get("distance") or 0.0),
+        "reverse": bool(node.get("reverse", False)),
+        "try_form_solid": bool(node.get("try_form_solid", True)),
+        "merge_entities": bool(node.get("merge_entities", True)),
+        "tolerance": float(node.get("tolerance") or 0.0001),
+        "sketch_name": sketch_name or "",
+    }
+    return [Op("surface_edit", params, "surface_edit (%s)" % params["operation"])]
+
+
+def lower_direct_edit_face(node, face_indices):
+    """direct_edit_face -> ONE direct_edit_face call."""
+    idx = sorted(int(i) for i in face_indices)
+    params = {
+        "operation": str(node["operation"]),
+        "face_indices": json.dumps(idx),
+        "distance": float(node.get("distance") or 0.0),
+        "angle_deg": float(node.get("angle_deg") or 0.0),
+        "reverse": bool(node.get("reverse", False)),
+        "translation": json.dumps(node["translation"]) if node.get("translation") is not None else "",
+        "rotation_axis": json.dumps(node["rotation_axis"]) if node.get("rotation_axis") is not None else "",
+        "rotation_origin": json.dumps(node.get("rotation_origin") or [0, 0, 0]),
+    }
+    return [Op("direct_edit_face", params, "direct_edit_face (%s) on faces %s" % (params["operation"], idx))]

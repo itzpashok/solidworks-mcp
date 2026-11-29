@@ -197,6 +197,15 @@ namespace SolidworksExecution.Controllers
                 case "thicken_surface":        return _service.ThickenSurface(request);
                 case "helix_curve":            return _service.HelixCurve(request);
                 case "combine_bodies":         return _service.CombineBodies(request);
+                case "measure_geometry":       return _service.MeasureGeometry(request);
+                case "inspect_dimensions_summary": return _service.InspectDimensionsSummary(request);
+                case "capture_orthographic_sheet": return _service.CaptureOrthographicSheet(request);
+                case "manage_equations":       return _service.ManageEquations(request);
+                case "manage_configurations":  return _service.ManageConfigurations(request);
+                case "check_interference":     return _service.CheckInterference(request);
+                case "boundary_feature":       return _service.BoundaryFeature(request);
+                case "surface_edit":           return _service.SurfaceEdit(request);
+                case "direct_edit_face":       return _service.DirectEditFace(request);
                 default:                       return null;
             }
         }

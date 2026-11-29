@@ -3038,20 +3038,28 @@ def replace_sketch_geometry(
     sketch_name: str,
     segments: str,
     rebuild: bool = True,
+    preserve_centerlines: bool = False,
 ) -> str:
-    """Replace all geometry inside an existing 2D sketch in-place and rebuild the part (~1-2s).
+    """Replace geometry inside an existing 2D sketch in-place and rebuild the part (~1-2s).
 
     sketch_name: exact feature tree name (e.g. 'Эскиз11' or 'Sketch1').
     segments: JSON array string of entities (same schema as add_sketch_entities: line, circle,
         rectangle, arc_center, ellipse, spline, optional construction=true).
-    rebuild: True (default) runs ForceRebuild3 and reports updated model health."""
+    rebuild: True (default) runs ForceRebuild3 and reports updated model health.
+    preserve_centerlines: True keeps existing construction/centerline segments intact so
+        Revolve/RevCut axis references never break during profile edits."""
     try:
         segs_obj = json.loads(segments)
     except Exception as ex:  # noqa: BLE001
         return f"FAILED | INVALID_JSON | segments must be a JSON array: {ex}"
     return _call(
         "replace_sketch_geometry",
-        {"sketch_name": sketch_name, "segments": segs_obj, "rebuild": rebuild},
+        {
+            "sketch_name": sketch_name,
+            "segments": segs_obj,
+            "rebuild": rebuild,
+            "preserve_centerlines": preserve_centerlines,
+        },
     )
 
 
@@ -3166,6 +3174,278 @@ def combine_bodies(
             "operation": operation,
             "main_body_index": main_body_index,
             "body_indices": body_indices,
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# Tool: measure_geometry
+# ---------------------------------------------------------------------------
+@mcp.tool(structured_output=False)
+def measure_geometry(
+    mode: Literal["entities", "wall_thickness"] = "entities",
+    entity1_type: Literal["face", "edge", "plane", "axis"] = "face",
+    entity1_index: int = -1,
+    entity1_name: str = "",
+    entity2_type: Literal["", "face", "edge", "plane", "axis"] = "",
+    entity2_index: int = -1,
+    entity2_name: str = "",
+    origin: str = "",
+    direction: str = "",
+    both_directions: bool = True,
+) -> str:
+    """Precision SolidWorks metrology ruler (IMeasure + RayIntersections wall thickness). Read-only.
+
+    mode='entities': measures 1 or 2 entities (face/edge by index from analyze_model, or plane/axis
+        by name). Returns distance, normal_distance, center_distance, delta_mm, angle_deg,
+        diameter_mm, radius_mm, length_mm, area_mm2, and parallel/perpendicular/intersect flags.
+    mode='wall_thickness': casts a ray from origin='[x,y,z]' along direction='[dx,dy,dz]' (meters)
+        through all solid bodies and returns every entry->exit wall thickness segment in mm."""
+    return _call(
+        "measure_geometry",
+        {
+            "mode": mode,
+            "entity1_type": entity1_type,
+            "entity1_index": entity1_index,
+            "entity1_name": entity1_name,
+            "entity2_type": entity2_type,
+            "entity2_index": entity2_index,
+            "entity2_name": entity2_name,
+            "origin": origin,
+            "direction": direction,
+            "both_directions": both_directions,
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# Tool: inspect_dimensions_summary
+# ---------------------------------------------------------------------------
+@mcp.tool(structured_output=False)
+def inspect_dimensions_summary(
+    merge_tol_mm: Annotated[float, Field(gt=0, description="Tolerance (mm) for grouping coplanar/coaxial surfaces")] = 0.05,
+    expected_checks: str = "[]",
+) -> str:
+    """Extract a complete drawing-verification passport of the finished 3D solid body. Read-only.
+
+    Returns exact tight bbox (mm), all cylinders classified as boss vs hole (diameter_mm, axis,
+    origin_mm, span_mm, length_mm), all X/Y/Z planar height levels (mm), torus fillets (radius_mm),
+    and cones. Pass optional expected_checks JSON array [{label, kind, expected_mm, tol_mm}]
+    (kind: bbox_x|bbox_y|bbox_z|diameter|hole_diameter|boss_diameter|x_level|y_level|z_level|fillet_r)
+    for an automated PASS/FAIL drawing-vs-model verification report."""
+    return _call(
+        "inspect_dimensions_summary",
+        {"merge_tol_mm": merge_tol_mm, "expected_checks": expected_checks},
+    )
+
+
+# ---------------------------------------------------------------------------
+# Tool: capture_orthographic_sheet
+# ---------------------------------------------------------------------------
+@mcp.tool(structured_output=False)
+def capture_orthographic_sheet(
+    output_path: str = "",
+    file_path: str = "",
+    section_plane: str = "right",
+    section_offset: float = 0.0,
+    section_flip: bool = False,
+    ortho_display_mode: Literal["hlv", "hlr", "shaded_edges", "shaded"] = "hlv",
+    panel_width: Annotated[int, Field(ge=200, le=2048, description="Single panel width in pixels")] = 800,
+    panel_height: Annotated[int, Field(ge=150, le=2048, description="Single panel height in pixels")] = 600,
+) -> str:
+    """Capture a 2x2 engineering verification sheet PNG (Front + Top + Section View + Isometric)
+    with view titles and exact BBox dimensions footer in one call. Read-only."""
+    return _call(
+        "capture_orthographic_sheet",
+        {
+            "output_path": output_path or file_path,
+            "file_path": file_path,
+            "section_plane": section_plane,
+            "section_offset": section_offset,
+            "section_flip": section_flip,
+            "ortho_display_mode": ortho_display_mode,
+            "panel_width": panel_width,
+            "panel_height": panel_height,
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# Tool: manage_equations
+# ---------------------------------------------------------------------------
+@mcp.tool(structured_output=False)
+def manage_equations(
+    action: Literal["list", "set", "batch_set", "delete"] = "list",
+    name: str = "",
+    expression: str = "",
+    equations: str = "[]",
+    index: int = -1,
+    rebuild: bool = True,
+) -> str:
+    """List, create/update, batch-set, or delete SolidWorks Global Variables and Equations.
+
+    Examples:
+      action='set', name='D_outer', expression='150mm'
+      action='set', name='D1@Sketch1', expression='\"D_outer\" / 2'
+      action='batch_set', equations='[{\"name\":\"D_outer\",\"expression\":\"150mm\"},{\"name\":\"H\",\"expression\":\"64mm\"}]'
+      action='delete', name='D_outer'"""
+    return _call(
+        "manage_equations",
+        {
+            "action": action,
+            "name": name,
+            "expression": expression,
+            "equations": equations,
+            "index": index,
+            "rebuild": rebuild,
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# Tool: manage_configurations
+# ---------------------------------------------------------------------------
+@mcp.tool(structured_output=False)
+def manage_configurations(
+    action: Literal["list", "add", "activate", "delete"] = "list",
+    name: str = "",
+    comment: str = "",
+    description: str = "",
+    parent_name: str = "",
+) -> str:
+    """List, add, activate, or delete configurations in the active Part or Assembly document."""
+    return _call(
+        "manage_configurations",
+        {
+            "action": action,
+            "name": name,
+            "comment": comment,
+            "description": description,
+            "parent_name": parent_name,
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# Tool: check_interference
+# ---------------------------------------------------------------------------
+@mcp.tool(structured_output=False)
+def check_interference(
+    treat_coincidence: bool = False,
+    include_multibody: bool = True,
+    treat_subassemblies_as_components: bool = False,
+    ignore_hidden: bool = True,
+) -> str:
+    """Run SolidWorks Interference Detection on the active Assembly (.SLDASM). Read-only.
+
+    Returns clear=True/False, interference_count, total_volume_mm3, and every colliding
+    component pair with exact overlap volume in mm^3."""
+    return _call(
+        "check_interference",
+        {
+            "treat_coincidence": treat_coincidence,
+            "include_multibody": include_multibody,
+            "treat_subassemblies_as_components": treat_subassemblies_as_components,
+            "ignore_hidden": ignore_hidden,
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# Tool: boundary_feature
+# ---------------------------------------------------------------------------
+@mcp.tool(structured_output=False)
+def boundary_feature(
+    direction1_sketches: str,
+    operation: Literal["boss", "cut", "surface"] = "boss",
+    direction2_sketches: str = "[]",
+    merge: bool = True,
+    thin_thickness: Annotated[float, Field(ge=0, description="Optional thin wall thickness in METERS (0 = solid)")] = 0.0,
+    reverse_thin: bool = False,
+) -> str:
+    """Create a smooth Boundary Boss, Boundary Cut, or Boundary Surface (InsertNetBlend2).
+
+    direction1_sketches: JSON array of >= 2 sketch/curve feature names (e.g. '[\"Sketch1\",\"Sketch2\"]').
+    direction2_sketches: optional JSON array of guide curve names."""
+    return _call(
+        "boundary_feature",
+        {
+            "direction1_sketches": direction1_sketches,
+            "operation": operation,
+            "direction2_sketches": direction2_sketches,
+            "merge": merge,
+            "thin_thickness": thin_thickness,
+            "reverse_thin": reverse_thin,
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# Tool: surface_edit
+# ---------------------------------------------------------------------------
+@mcp.tool(structured_output=False)
+def surface_edit(
+    operation: Literal["knit", "offset", "fill"],
+    face_indices: str = "[]",
+    edge_indices: str = "[]",
+    surface_body_indices: str = "[]",
+    distance: Annotated[float, Field(ge=0, description="Offset surface distance in METERS (0 = copy face)")] = 0.0,
+    reverse: bool = False,
+    try_form_solid: bool = True,
+    merge_entities: bool = True,
+    tolerance: Annotated[float, Field(gt=0, description="Knit gap tolerance in METERS")] = 0.0001,
+    sketch_name: str = "",
+) -> str:
+    """Perform surface modeling edits: knit surfaces (optionally forming a solid), offset solid
+    faces into surface bodies, or fill a closed boundary (sketch or edges) with a surface patch."""
+    return _call(
+        "surface_edit",
+        {
+            "operation": operation,
+            "face_indices": face_indices,
+            "edge_indices": edge_indices,
+            "surface_body_indices": surface_body_indices,
+            "distance": distance,
+            "reverse": reverse,
+            "try_form_solid": try_form_solid,
+            "merge_entities": merge_entities,
+            "tolerance": tolerance,
+            "sketch_name": sketch_name,
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# Tool: direct_edit_face
+# ---------------------------------------------------------------------------
+@mcp.tool(structured_output=False)
+def direct_edit_face(
+    operation: Literal["offset", "translate", "rotate", "delete_only", "delete_patch", "delete_fill", "delete_fill_tangent"],
+    face_indices: str,
+    distance: float = 0.0,
+    angle_deg: float = 0.0,
+    reverse: bool = False,
+    translation: str = "",
+    rotation_axis: str = "",
+    rotation_origin: str = "[0,0,0]",
+) -> str:
+    """Direct-edit faces on native or imported (STEP/IGES) solid bodies (Move Face & Delete Face).
+
+    operation='offset': offsets faces along their normals by distance (meters).
+    operation='translate': moves faces by translation='[dx,dy,dz]' (meters).
+    operation='rotate': rotates faces by angle_deg around rotation_axis='[ax,ay,az]' through rotation_origin.
+    operation='delete_patch': deletes holes/fillets/bosses and extends neighbors to heal the solid."""
+    return _call(
+        "direct_edit_face",
+        {
+            "operation": operation,
+            "face_indices": face_indices,
+            "distance": distance,
+            "angle_deg": angle_deg,
+            "reverse": reverse,
+            "translation": translation,
+            "rotation_axis": rotation_axis,
+            "rotation_origin": rotation_origin,
         },
     )
 

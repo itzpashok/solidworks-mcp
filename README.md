@@ -2,7 +2,7 @@
 
 Модернизированный MCP-сервер (Model Context Protocol) для автоматизации 3D-моделирования, анализа, чертежей и сборок в **SolidWorks 2025 / 2026** (полная поддержка русской и английской локализаций).
 
-> Форк [eyfel/mcp-server-solidworks](https://github.com/eyfel/mcp-server-solidworks) (SolidPilot) с расширением с **47 до 60 MCP-инструментов**, **26 типами узлов Feature Graph IR**, 3D-поверхностями/спиралями, Hole Wizard, условной и физической резьбой, живыми разрезами на скриншотах, диагностикой геометрии и ГОСТ-материалами.
+> Форк [eyfel/mcp-server-solidworks](https://github.com/eyfel/mcp-server-solidworks) (SolidPilot) с расширением с **47 до 69 MCP-инструментов**, **29 типами узлов Feature Graph IR**, точной метрологией и сверкой с чертежом (`measure_geometry`, `inspect_dimensions_summary`, `capture_orthographic_sheet`), глобальными уравнениями и конфигурациями, проверкой пересечений в сборках, прямым редактированием граней, 3D-поверхностями/спиралями, Hole Wizard и ГОСТ-материалами.
 > Подробный список всех отличий и исправлений: [CHANGELOG.md](CHANGELOG.md).
 
 ---
@@ -10,12 +10,14 @@
 ## Ключевые возможности
 
 - **Feature Graph IR (`submit_feature_graph`)** — декларативное описание всей детали в одном JSON (или через `graph_path` к файлу на диске) с детерминированной компиляцией, геометрическими якорями, серверными фильтрами рёбер (`edge_filter`) и автооткатом при ошибке (`rollback_on_error=True`).
-- **60 MCP-инструментов + 13 MCP-ресурсов**:
-  - **2D и 3D эскизы:** примитивы, пакетное создание (`add_sketch_entities`), мгновенная замена геометрии на месте (`replace_sketch_geometry`), 3D-эскизы (`create_3d_sketch`), 3D-спирали (`helix_curve`).
-  - **Твёрдотельное и поверхностное моделирование:** `boss` / `cut` / `revolve` / `revolve_cut` / `sweep` / `sweep_cut` / `loft` / `loft_cut` / `surface_loft` (с `guide_curves`, касательностью, `thin_thickness` и `merge`), `thicken_surface`, `shell_feature`, `draft_feature`, `combine_bodies`, массивы фич и твёрдых тел (`pattern_bodies`, 2D-сетки, круговые массивы по цилиндрической грани).
+- **69 MCP-инструментов + 13 MCP-ресурсов**:
+  - **Метрология и сверка с чертежом (v1.1.0):** `measure_geometry` (рулетка `IMeasure` между гранями/рёбрами/плоскостями + замер толщины стенок лучом `wall_thickness`), `inspect_dimensions_summary` («паспорт детали»: точный аналитический `bbox`, все цилиндры `boss`/`hole`, уровни плоскостей X/Y/Z, скругления, конусы и автоматическая таблица проверок `expected_checks` PASS/FAIL), `capture_orthographic_sheet` (единая 2×2 карточка: Спереди + Сверху + Разрез + Изометрия + габариты).
+  - **Параметризация и проверки сборок (v1.1.0):** `manage_equations` (глобальные переменные и уравнения с автолокализацией единиц `mm`), `manage_configurations` (исполнения деталей и сборок), `check_interference` (поиск пересечений и точного объёма коллизий в `.SLDASM`).
+  - **2D и 3D эскизы:** примитивы, пакетное создание (`add_sketch_entities`), мгновенная замена геометрии на месте (`replace_sketch_geometry` с флагом `preserve_centerlines=True` для `Revolve`/`RevCut`), 3D-эскизы (`create_3d_sketch`), 3D-спирали (`helix_curve`).
+  - **Твёрдотельное, поверхностное и прямое моделирование:** `boss` / `cut` / `revolve` / `revolve_cut` / `sweep` / `sweep_cut` / `loft` / `loft_cut` / `surface_loft` (с `guide_curves`, касательностью, `thin_thickness` и `merge`), `boundary_feature`, `surface_edit` (`knit`, `offset`, `fill`), `direct_edit_face` (Move Face `offset`/`translate`/`rotate` и Delete Face `delete_patch`/`delete_fill` для импортированных STEP), `thicken_surface`, `shell_feature`, `draft_feature`, `combine_bodies`, массивы фич и твёрдых тел (`pattern_bodies`, 2D-сетки, круговые массивы по цилиндрической грани).
   - **Отверстия и резьбы:** `hole_wizard` (ISO/DIN/ANSI/BSI/JIS/GB), `add_cosmetic_thread` (условная резьба), `thread_feature` (физическая 3D-резьба).
   - **Листовой металл, сборки и чертежи:** `sheet_metal_feature`, `insert_component`, `add_mate`, `analyze_assembly`, `create_drawing`, `analyze_drawing` (DXF/DWG → IR), `export_document` (STEP/IGES/STL/PDF/DWG/DXF).
-  - **Контроль качества и визуализация:** `check_model_health` (ошибки дерева + `IBody2.Check3`), `screenshot` с живым разрезом **Section View** и чистым рендером без триады, `analyze_model` с плотным `bbox` по тесселяции и серверной фильтрацией рёбер, `search_materials` с алиасами ГОСТ (`Д16Т`, `Сталь 45`, `12Х18Н10Т`, `ВТ6` и др.).
+  - **Контроль качества и визуализация:** `check_model_health` (ошибки дерева + `IBody2.Check3`), `screenshot` с живым разрезом **Section View** (с гарантированным автосбросом) и чистым `shaded_edges` без треугольников сетки, `analyze_model` с точным аналитическим `bbox` (`IBody2.GetExtremePoint`) и серверной фильтрацией рёбер, `search_materials` с алиасами ГОСТ (`Д16Т`, `Сталь 45`, `12Х18Н10Т`, `ВТ6` и др.).
 
 ---
 
@@ -24,7 +26,7 @@
 ```mermaid
 flowchart TD
     AI["AI-клиент (Antigravity · Claude Desktop · Cursor)"]
-    ADAPT["adapters/claude/server.py<br/>Python MCP SDK (60 tools · 13 resources)"]
+    ADAPT["adapters/claude/server.py<br/>Python MCP SDK (69 tools · 13 resources)"]
     COMP["compiler/solidworks/pycompiler<br/>Детерминированный IR-компилятор + резолвер"]
     EXE["execution/solidworks/SolidworksExecution.exe<br/>C# .NET 4.8 · HTTP REST :5000 · STA-поток"]
     SW["SolidWorks 2025 / 2026 (COM API)"]
@@ -41,7 +43,7 @@ flowchart TD
 | Контракты и IR-схема | `cad-planner/` | JSON / Python | Схема Feature Graph IR (`feature-graph.schema.json`), рецепты (`recipe-usage.md`), чтение DXF/DWG |
 | IR-компилятор | `compiler/solidworks/pycompiler/` | Python | Валидация IR, трансляция узлов в команды, резолвер граней/рёбер/осей |
 | Исполнительный сервер | `execution/solidworks/` | C# (.NET 4.8) | Единственный слой, работающий с SolidWorks COM API (строго в одном STA-потоке) |
-| MCP-адаптер | `adapters/claude/` | Python | MCP-сервер (60 инструментов, 13 ресурсов), автозапуск `SolidworksExecution.exe` |
+| MCP-адаптер | `adapters/claude/` | Python | MCP-сервер (69 инструментов, 13 ресурсов), автозапуск `SolidworksExecution.exe` |
 
 ---
 
@@ -248,9 +250,9 @@ $env:PYTHONPATH = ".\adapters\claude;.\compiler\solidworks"
 ```
 
 Ожидаемый результат:
-- `test_schema_contract.py` — `OK - 60 tools in sync; 13 resources + 1 template in sync`
-- `test_ir_schema_contract.py` — `OK - 24 vocabulary sets / 125 tokens in sync`
-- `test_compiler.py` — `58/58 passed`
+- `test_schema_contract.py` — `OK - 69 tools in sync; 13 resources + 1 template in sync`
+- `test_ir_schema_contract.py` — `OK - 24 vocabulary sets / 131 tokens in sync`
+- `test_compiler.py` — `59/59 passed`
 
 ---
 

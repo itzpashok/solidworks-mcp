@@ -1479,6 +1479,22 @@ namespace SolidworksExecution.Services
             {
                 var body = b as IBody2;
                 if (body == null) continue;
+                try
+                {
+                    // Exact analytical B-Rep extremes along ±X, ±Y, ±Z (zero tessellation chord error!)
+                    double ox, oy, oz;
+                    bool ok = true;
+                    if (body.GetExtremePoint(-1, 0, 0, out ox, out oy, out oz)) { if (ox < minX) minX = ox; } else ok = false;
+                    if (body.GetExtremePoint( 1, 0, 0, out ox, out oy, out oz)) { if (ox > maxX) maxX = ox; } else ok = false;
+                    if (body.GetExtremePoint(0, -1, 0, out ox, out oy, out oz)) { if (oy < minY) minY = oy; } else ok = false;
+                    if (body.GetExtremePoint(0,  1, 0, out ox, out oy, out oz)) { if (oy > maxY) maxY = oy; } else ok = false;
+                    if (body.GetExtremePoint(0, 0, -1, out ox, out oy, out oz)) { if (oz < minZ) minZ = oz; } else ok = false;
+                    if (body.GetExtremePoint(0, 0,  1, out ox, out oy, out oz)) { if (oz > maxZ) maxZ = oz; } else ok = false;
+                    if (ok) { any = true; continue; }
+                }
+                catch { }
+
+                // Fallback: face tessellation vertices
                 object[] faces = body.GetFaces() as object[];
                 if (faces == null) continue;
                 foreach (var fo in faces)

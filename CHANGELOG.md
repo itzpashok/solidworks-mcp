@@ -4,6 +4,52 @@
 
 ---
 
+## [1.1.0] — 2026-11-29
+
+Крупный релиз метрологии, автоматической сверки 3D-модели с чертежом, параметризации, анализа сборок и прямого редактирования: расширение с **60 до 69 MCP-инструментов** и с **26 до 29 типов узлов Feature Graph IR**.
+
+### Новые MCP-инструменты (+9 инструментов: 60 → 69)
+
+#### Метрология и автоматическая сверка с чертежом (`SolidWorksService.Metrology.cs`, `Visual.cs`)
+- **`measure_geometry`** — «умная рулетка» SolidWorks (read-only):
+  - `mode='entities'`: точные измерения через `IModelDocExtension.CreateMeasure()` между 1–2 гранями/рёбрами/плоскостями/осями (`distance_mm`, `normal_distance_mm`, `center_distance_mm`, `delta_mm`, `angle_deg`, `diameter_mm`, `radius_mm`, `length_mm`, `area_mm2`, `is_parallel`, `is_perpendicular`, `is_intersect`);
+  - `mode='wall_thickness'`: лучевой замер толщины стенок в произвольной точке и направлении (`IModelDoc2.RayIntersections` с `DispatchWrapper[]` + отказоустойчивый Möller–Trumbore fallback) — возвращает каждый сегмент «вход → выход» и `min/max_thickness_mm`.
+- **`inspect_dimensions_summary`** — «паспорт готовой 3D-детали» для мгновенной сверки с чертежом (read-only):
+  - точный аналитический `bbox` в мм;
+  - классификация всех цилиндров на `boss` (наружный вал/бобышка) vs `hole` (отверстие) с `diameter_mm`, `axis`, `origin_mm`, `span_mm`, `length_mm`;
+  - группировка плоских ступенек/уровней по `x_levels_mm`, `y_levels_mm`, `z_levels_mm`;
+  - радиусы тороидальных скруглений (`fillet_tori`) и конусы/фаски (`cones`);
+  - опциональный параметр **`expected_checks`** (`[{label, kind, expected_mm, tol_mm}]`) — автоматическая таблица верификации **PASS/FAIL** с `actual_mm` и `delta_mm`.
+- **`capture_orthographic_sheet`** — генерация единой 2×2 верификационной карточки PNG за один вызов (`FRONT (HLV/HLR)` + `TOP (HLV/HLR)` + `SECTION` + `ISOMETRIC (SHADED)` + подписи видов и строка точного `BBox` в мм).
+
+#### Параметризация и проверка сборок (`SolidWorksService.Parametrics.cs`)
+- **`manage_equations`** — управление глобальными переменными и уравнениями (`list`, `set`, `batch_set`, `delete`) через `IEquationMgr` с автоадаптацией суффикса `mm` для русской локализации SolidWorks.
+- **`manage_configurations`** — управление конфигурациями (`list`, `add`, `activate`, `delete`) в деталях и сборках.
+- **`check_interference`** — проверка пересечений в активной сборке `.SLDASM` через `IAssemblyDoc.InterferenceDetectionManager` с точным объёмом коллизий `volume_mm3`, списком конфликтующих компонентов и гарантированным выходом `mgr.Done()`.
+
+#### Поверхностное и прямое редактирование (`SolidWorksService.Surfacing.cs`)
+- **`boundary_feature`** — многопрофильное плавное построение `boss` / `cut` / `surface` с направляющими (`direction1_sketches`, `direction2_sketches`, `thin_thickness`, `merge`) через стабильные COM-методы `InsertProtrusionBlend2` / `InsertCutBlend` / `InsertLoftRefSurface2`.
+- **`surface_edit`** — редактирование поверхностей:
+  - `operation='knit'` (`InsertSewRefSurface` с выбором `SURFACEBODY` и `UseGapFilters=true` — сшивка поверхностей в единое листовое или твёрдое тело);
+  - `operation='offset'` (`InsertOffsetSurface` — смещение/копирование граней);
+  - `operation='fill'` (`InsertFillSurface2` — заполнение замкнутого контура эскиза или рёбер).
+- **`direct_edit_face`** — прямое редактирование граней на нативных и импортированных `STEP/IGES` телах:
+  - Move Face (`offset`, `translate`, `rotate` через `InsertMoveFace3`);
+  - Delete Face (`delete_only`, `delete_patch`, `delete_fill`, `delete_fill_tangent` через `Extension.InsertDeleteFace`).
+
+### Улучшения и исправления багов
+- **Аналитический `bbox` без погрешности хорд (`ComputeTightSolidBBox`):** переведён с тесселяции `GetTessTriangles` (дававшей погрешность `-0,22 мм` на цилиндрах `Ø150`) на точный `IBody2.GetExtremePoint` по `±X/±Y/±Z` — точность `0,000 мм` и в ~100 раз быстрее.
+- **Фикс `screenshot(display_mode='shaded_edges')`:** заменён `ViewDisplayFaceted()` (режим фасетной сетки `12`, рисовавший треугольники на гранях) на нативный `IModelView.DisplayMode = 7` (`swSHADED_EDGES`) — чистые B-Rep кромки без артефактов сетки.
+- **Фикс автосброса `Section View` в `screenshot`:** `svd.GraphicsOnlySection = false` гарантирует, что `RemoveSectionView()` в `finally` полностью выключает разрез после снимка и модель не остаётся разрезанной во вьюпорте.
+- **`replace_sketch_geometry(preserve_centerlines=True)`:** позволяет править контур эскизов под `Revolve` / `RevCut` на месте без удаления вспомогательных осевых линий и без потери ссылки на ось вращения.
+- **IR-компилятор (`pycompiler` & `feature-graph.schema.json`):** добавлены 3 новых типа узлов — `boundary`, `surface_edit`, `direct_edit_face` (**29 типов узлов**).
+
+### Верификация
+- Офлайн-контракты: `test_schema_contract.py` (**69/69 tools**), `test_ir_schema_contract.py` (**24 sets / 131 tokens**), `test_execution_client_http.py`, `test_compiler.py` (**59/59 passed**).
+- Живые тесты в **SolidWorks 2025 (33.5.0 RU)**: все 5 сквозных наборов прошли на 100% (`inspect_dimensions_summary` 10/10 проверок на `Sculptural_Impeller_14B.SLDPRT` с `Δ=0,000 мм`, `measure_geometry` entities + wall_thickness `9,000 мм`, `capture_orthographic_sheet`, `replace_sketch_geometry(preserve_centerlines=True)`, `manage_equations`, `manage_configurations`, `boundary_feature`, `direct_edit_face(offset + delete_patch)`, `surface_edit(offset + fill + knit 2→1)`, `check_interference` `32000,0 мм³` и `0`).
+
+---
+
 ## [1.0.0] — 2026-11-29
 
 Крупное обновление функциональности, точности и стабильности для работы с **SolidWorks 2025/2026** (включая русскую локализацию интерфейса): расширение с **47 до 60 MCP-инструментов**, с **21 до 26 типов узлов Feature Graph IR**, 3D-поверхности и спирали, визуальная верификация с живыми разрезами, быстрое in-place редактирование эскизов и диагностика здоровья модели.

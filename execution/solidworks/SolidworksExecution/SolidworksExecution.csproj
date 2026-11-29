@@ -103,6 +103,9 @@
     <Compile Include="Services\SolidWorksService.Holes.cs" />
     <Compile Include="Services\SolidWorksService.Visual.cs" />
     <Compile Include="Services\SolidWorksService.Advanced.cs" />
+    <Compile Include="Services\SolidWorksService.Metrology.cs" />
+    <Compile Include="Services\SolidWorksService.Parametrics.cs" />
+    <Compile Include="Services\SolidWorksService.Surfacing.cs" />
     <Compile Include="Startup.cs" />
   </ItemGroup>
   <ItemGroup>
