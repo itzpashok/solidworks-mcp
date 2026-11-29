@@ -207,8 +207,11 @@ namespace SolidworksExecution.Services
                     double? yMax = p?.Value<double?>("y_max");
                     double? zMin = p?.Value<double?>("z_min");
                     double? zMax = p?.Value<double?>("z_max");
+                    double minLength = p?.Value<double?>("min_length") ?? 0.0;
+                    double maxLength = p?.Value<double?>("max_length") ?? 0.0;
+                    string convexity = (p?.Value<string>("convexity") ?? "").Trim().ToLowerInvariant();
                     int limit = p?.Value<int?>("limit") ?? 0;
-                    JObject edgeAnalysis = ReadEdges(partDoc, near, k, axis, edgeType, radiusFilter, radiusTol, xMin, xMax, yMin, yMax, zMin, zMax, limit);
+                    JObject edgeAnalysis = ReadEdges(partDoc, near, k, axis, edgeType, radiusFilter, radiusTol, xMin, xMax, yMin, yMax, zMin, zMax, limit, minLength, maxLength, convexity);
                     results.Add(edgeAnalysis.ToString(Newtonsoft.Json.Formatting.None));
                 }
                 else if (analysisType == "faces")
@@ -1522,19 +1525,65 @@ namespace SolidworksExecution.Services
             return any ? new[] { minX, minY, minZ, maxX, maxY, maxZ } : null;
         }
 
+        private static string ClassifyEdgeConvexity(IEdge edge, double[] mid)
+        {
+            try
+            {
+                var adj = edge.GetTwoAdjacentFaces2() as object[];
+                if (adj == null || adj.Length < 2) return "smooth";
+                var f0 = adj[0] as IFace2;
+                var f1 = adj[1] as IFace2;
+                if (f0 == null || f1 == null) return "smooth";
+                var s0 = f0.IGetSurface();
+                var s1 = f1.IGetSurface();
+                if (s0 == null || s1 == null) return "smooth";
+
+                double[] n0 = null;
+                if (s0.IsPlane()) n0 = f0.Normal as double[];
+                else
+                {
+                    var cp = f0.GetClosestPointOn(mid[0], mid[1], mid[2]) as double[];
+                    if (cp != null && cp.Length >= 5)
+                    {
+                        var ev = s0.Evaluate(cp[3], cp[4], 0, 0) as double[];
+                        if (ev != null && ev.Length >= 6)
+                        {
+                            double sgn = f0.FaceInSurfaceSense() ? -1.0 : 1.0;
+                            n0 = new[] { ev[3] * sgn, ev[4] * sgn, ev[5] * sgn };
+                        }
+                    }
+                }
+                if (n0 == null || n0.Length < 3) return "smooth";
+
+                var b1 = f1.GetBox() as double[];
+                if (b1 == null || b1.Length < 6) return "smooth";
+                double cx = 0.5 * (b1[0] + b1[3]) - mid[0];
+                double cy = 0.5 * (b1[1] + b1[4]) - mid[1];
+                double cz = 0.5 * (b1[2] + b1[5]) - mid[2];
+                double dot = cx * n0[0] + cy * n0[1] + cz * n0[2];
+                if (dot < -1e-6) return "convex";
+                if (dot > 1e-6) return "concave";
+                return "smooth";
+            }
+            catch { return "smooth"; }
+        }
+
         private JObject ReadEdges(
             IPartDoc partDoc, double[] near = null, int k = 0, double[] axis = null,
             string edgeType = "", double radiusFilter = 0.0, double radiusTol = 0.0005,
             double? xMin = null, double? xMax = null,
             double? yMin = null, double? yMax = null,
             double? zMin = null, double? zMax = null,
-            int limit = 0)
+            int limit = 0,
+            double minLength = 0.0, double maxLength = 0.0, string convexity = "")
         {
             var root = new JObject();
             var edgesArr = new JArray();
             int idx = 0;
             bool needCurveInfo = !string.IsNullOrEmpty(edgeType) || radiusFilter > 0.0;
             bool hasBounds = xMin.HasValue || xMax.HasValue || yMin.HasValue || yMax.HasValue || zMin.HasValue || zMax.HasValue;
+            bool needLen = minLength > 0.0 || maxLength > 0.0;
+            bool needConv = !string.IsNullOrEmpty(convexity);
 
             var swTotal = System.Diagnostics.Stopwatch.StartNew();
             object[] bodies = partDoc.GetBodies2((int)swBodyType_e.swSolidBody, true) as object[];
@@ -1564,6 +1613,35 @@ namespace SolidworksExecution.Services
                             if (yMax.HasValue && my > yMax.Value) continue;
                             if (zMin.HasValue && mz < zMin.Value) continue;
                             if (zMax.HasValue && mz > zMax.Value) continue;
+                        }
+
+                        if (needLen)
+                        {
+                            double elen = ej["length"] != null ? ej["length"].Value<double>() : -1.0;
+                            if (elen < 0.0)
+                            {
+                                var sA = ej["start"] as JArray;
+                                var eA = ej["end"] as JArray;
+                                if (sA != null && eA != null && sA.Count >= 3 && eA.Count >= 3)
+                                {
+                                    double dx = sA[0].Value<double>() - eA[0].Value<double>();
+                                    double dy = sA[1].Value<double>() - eA[1].Value<double>();
+                                    double dz = sA[2].Value<double>() - eA[2].Value<double>();
+                                    elen = Math.Sqrt(dx * dx + dy * dy + dz * dz);
+                                }
+                            }
+                            if (minLength > 0.0 && elen < minLength) continue;
+                            if (maxLength > 0.0 && elen > maxLength) continue;
+                            ej["length"] = R6(elen);
+                        }
+
+                        if (needConv)
+                        {
+                            var mid = ej["mid"] as JArray;
+                            if (mid == null || mid.Count < 3) continue;
+                            string conv = ClassifyEdgeConvexity(edge, new[] { mid[0].Value<double>(), mid[1].Value<double>(), mid[2].Value<double>() });
+                            if (conv != convexity) continue;
+                            ej["convexity"] = conv;
                         }
 
                         if (needCurveInfo)

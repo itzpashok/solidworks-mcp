@@ -1317,5 +1317,121 @@ namespace SolidworksExecution.Services
                 return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(), "SKETCH_3D_ERROR", ex.Message);
             }
         }
+
+        // =========================================================================
+        // Tool: add_sketch_text (engraving / markings directly in active 2D sketch)
+        // =========================================================================
+        public ExecutionResponse AddSketchText(ToolRequest request)
+        {
+            if (_guard.IsDuplicate(request.OperationId))
+                return _guard.GetDuplicate(request.OperationId);
+
+            if (!_guard.IsStateVersionValid(request.StateVersion))
+                return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                    "INVALID_STATE_VERSION", "Incoming state_version does not match current state.");
+
+            if (!EnsureConnected())
+                return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                    "COM_ATTACH_FAILED", "SolidWorks process not found or COM not registered.");
+
+            try
+            {
+                var p = request.Params as JObject;
+                string text = p?.Value<string>("text") ?? "";
+                if (string.IsNullOrEmpty(text))
+                    return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                        "MISSING_PARAMETER", "text is required for add_sketch_text.");
+
+                double x = p?.Value<double?>("x") ?? 0.0;
+                double y = p?.Value<double?>("y") ?? 0.0;
+                double height = p?.Value<double?>("height") ?? 0.005;
+                string font = p?.Value<string>("font") ?? "Arial";
+                bool bold = p?.Value<bool?>("bold") ?? true;
+                bool italic = p?.Value<bool?>("italic") ?? false;
+                bool flipV = p?.Value<bool?>("flip_vertical") ?? false;
+                bool flipH = p?.Value<bool?>("flip_horizontal") ?? false;
+                double widthFactor = p?.Value<double?>("width_factor") ?? 1.0;
+                double spacing = p?.Value<double?>("spacing") ?? 1.0;
+                string alignStr = (p?.Value<string>("alignment") ?? "center").ToLowerInvariant();
+                // swTextAlignment_e: 0=Left, 1=Center, 2=Right
+                int alignCode = alignStr == "left" ? 0
+                    : alignStr == "right" ? 2
+                    : 1;
+
+                var modelDoc = _solidWorks.IActiveDoc2 as IModelDoc2;
+                if (modelDoc == null)
+                    return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                        "NO_ACTIVE_DOCUMENT", "No active document found in SolidWorks.");
+
+                if (modelDoc.SketchManager.ActiveSketch == null)
+                    return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                        "SKETCH_NOT_ACTIVE", "Call create_sketch first before add_sketch_text.");
+
+                modelDoc.ClearSelection2(true);
+                int wfPct = (int)Math.Round(widthFactor <= 5.0 ? widthFactor * 100.0 : widthFactor);
+                int spPct = (int)Math.Round(spacing <= 5.0 ? spacing * 100.0 : spacing);
+                var skText = modelDoc.InsertSketchText(
+                    x, y, 0.0, text, alignCode,
+                    flipV ? 1 : 0, flipH ? 1 : 0,
+                    wfPct, spPct) as ISketchText;
+                if (skText == null)
+                    return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                        "SKETCH_TEXT_FAILED", $"InsertSketchText returned null for '{text}'.");
+
+                try
+                {
+                    var tf = skText.GetTextFormat() as ITextFormat;
+                    if (tf != null)
+                    {
+                        tf.TypeFaceName = font;
+                        tf.CharHeight = height;
+                        tf.Bold = bold;
+                        tf.Italic = italic;
+                        skText.SetTextFormat(false, tf);
+                    }
+                }
+                catch { }
+
+                modelDoc.GraphicsRedraw2();
+                string activeSketchName = (modelDoc.SketchManager.ActiveSketch as IFeature)?.Name;
+
+                var resp = new ExecutionResponse
+                {
+                    OperationId = request.OperationId,
+                    Status = "COMPLETED",
+                    Verified = true,
+                    StateVersion = _guard.GetCurrentStateVersion() + 1,
+                    CadState = new CadState
+                    {
+                        StateVersion = _guard.GetCurrentStateVersion() + 1,
+                        ActiveDocument = modelDoc.GetTitle(),
+                        DocumentType = "PART",
+                        ActiveSketch = activeSketchName,
+                        Features = new List<string> { $"sketch_text:{text}" },
+                        Dimensions = new List<string>()
+                    },
+                    ResultGeometry = new Dictionary<string, object>
+                    {
+                        ["text"] = text,
+                        ["x"] = x,
+                        ["y"] = y,
+                        ["height"] = height,
+                        ["font"] = font,
+                        ["bold"] = bold
+                    },
+                    Error = null
+                };
+                _guard.RegisterCompleted(request.OperationId, resp);
+                return resp;
+            }
+            catch (COMException ex)
+            {
+                return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(), "COM_ERROR", ex.Message);
+            }
+            catch (Exception ex)
+            {
+                return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(), "SKETCH_TEXT_ERROR", ex.Message);
+            }
+        }
     }
 }

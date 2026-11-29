@@ -82,10 +82,27 @@ namespace SolidworksExecution.Services
                     return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
                         "NO_ACTIVE_DOCUMENT", "No active document found in SolidWorks.");
 
-                // Direction + end-condition controls (boss/cut). reverse flips the feature direction
-                // (needed e.g. for a cut sketched on a part FACE, where "into the body" is the opposite
-                // side from a cut sketched on a boundary plane). through = through-all (depth ignored).
+                // Direction + end-condition controls (boss/cut). reverse flips the feature direction.
+                // Optional world-space direction_vec [dx, dy, dz] resolves reverse deterministically from
+                // the active sketch's true 3D normal (s2m.ArrayData[6..8]), eliminating face-normal sign errors!
                 bool reverse = p?.Value<bool?>("reverse") ?? false;
+                bool hasDirVec = false;
+                double[] dirVec = null;
+                var dvTok = p?["direction_vec"];
+                if (dvTok is JArray dvArr && dvArr.Count >= 3)
+                {
+                    dirVec = new[] { dvArr[0].Value<double>(), dvArr[1].Value<double>(), dvArr[2].Value<double>() };
+                    hasDirVec = true;
+                }
+                else if (dvTok != null && dvTok.Type == JTokenType.String && !string.IsNullOrWhiteSpace(dvTok.Value<string>()))
+                {
+                    var dvParsed = JArray.Parse(dvTok.Value<string>());
+                    if (dvParsed.Count >= 3)
+                    {
+                        dirVec = new[] { dvParsed[0].Value<double>(), dvParsed[1].Value<double>(), dvParsed[2].Value<double>() };
+                        hasDirVec = true;
+                    }
+                }
                 int endCond = upToSurface
                     ? (int)swEndConditions_e.swEndCondUpToSurface
                     : midPlane
@@ -97,9 +114,29 @@ namespace SolidworksExecution.Services
                 // Default a missing depth to 0 so the API call is safe (e.g. a REST through-cut with no depth).
                 double depthVal = depth ?? 0.0;
 
-                // Capture the active sketch name before exiting — it is the PROFILE for sweep (and is
-                // useful context generally). Re-selected by name after exit (names resolve post-exit).
-                string activeProfileSketchName = (modelDoc.SketchManager.ActiveSketch as IFeature)?.Name;
+                // Capture the active sketch name + world normal BEFORE exiting sketch mode.
+                var activeSketchObj = modelDoc.SketchManager.ActiveSketch as ISketch;
+                string activeProfileSketchName = (activeSketchObj as IFeature)?.Name;
+                if (hasDirVec && activeSketchObj != null && (featureType == "boss" || featureType == "cut"))
+                {
+                    try
+                    {
+                        var s2m = activeSketchObj.ModelToSketchTransform?.IInverse();
+                        double[] d = s2m?.ArrayData as double[];
+                        if (d != null && d.Length >= 9)
+                        {
+                            double dot = d[6] * dirVec[0] + d[7] * dirVec[1] + d[8] * dirVec[2];
+                            if (Math.Abs(dot) > 1e-4)
+                            {
+                                // Boss default (reverse=false) extrudes along +normal; reverse=true goes -normal.
+                                // Cut default (reverse=false -> dir=true) cuts along -normal; reverse=true goes +normal.
+                                reverse = (featureType == "boss") ? (dot < 0.0) : (dot > 0.0);
+                                ExecLog.Write($"extrude direction_vec=[{dirVec[0]:F2},{dirVec[1]:F2},{dirVec[2]:F2}] skN=[{d[6]:F2},{d[7]:F2},{d[8]:F2}] dot={dot:F3} -> reverse={reverse}");
+                            }
+                        }
+                    }
+                    catch { }
+                }
 
                 // Exit sketch mode if a sketch is still active. EXCEPTION: revolve selects its axis
                 // line by coordinate, which only works while the sketch is still active (a closed
@@ -363,7 +400,7 @@ namespace SolidworksExecution.Services
                     // through-all works regardless of which face the profile was sketched on.
                     bool isSheetMetal = (flatPat != null);
                     bool normalCut = isSheetMetal;
-                    bool dir = isSheetMetal ? reverse : !reverse;
+                    bool dir = (isSheetMetal && !hasDirVec) ? reverse : !reverse;
                     feature = FeatureCutOnce(featureMgr, dir, endCond, depthVal, normalCut);
                     if (feature == null)
                     {

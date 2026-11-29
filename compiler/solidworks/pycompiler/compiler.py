@@ -99,6 +99,9 @@ def compile_and_run(port, graph):
                     segs = [_transform_entity_params(dict(s), frame_fn, frame_mirror)
                             for s in (params.get("segments") or [])]
                     params = dict(params, segments=segs)
+                elif frame_fn is not None and op.tool == "add_sketch_text":
+                    tx, ty = frame_fn(params.get("x", 0.0), params.get("y", 0.0))
+                    params = dict(params, x=tx, y=ty)
                 resp = port.execute(op.tool, params, sv)
                 result.exec_calls += 1
                 sv = _advance(resp, sv, nid, ntype, op)
@@ -182,6 +185,32 @@ def compile_and_run(port, graph):
                             "node_id": "_material", "node_type": "material"}
             result.final_state_version = sv
             return result
+
+    # 5) Optional graph-level appearance (v1.2.0) — applied after geometry & material.
+    appearance = graph.get("appearance")
+    if appearance is not None:
+        app_list = appearance if isinstance(appearance, list) else [appearance]
+        for idx_a, app in enumerate(app_list):
+            rec = {"id": "_appearance_%d" % idx_a, "type": "appearance", "status": "PENDING", "ops": []}
+            try:
+                aparams = dict(app)
+                if aparams.get("feature") and aparams["feature"] in node_features:
+                    aparams["feature_name"] = node_features[aparams.pop("feature")]
+                op = lowering.Op("set_appearance", aparams, "set appearance")
+                resp = port.execute(op.tool, op.params, sv)
+                result.exec_calls += 1
+                sv = _advance(resp, sv, rec["id"], "appearance", op)
+                rec["ops"].append({"tool": op.tool, "note": op.note, "state_version": sv})
+                rec["status"] = "COMPLETED"
+                result.node_log.append(rec)
+            except Exception as ex:
+                rec["status"] = "FAILED"
+                result.node_log.append(rec)
+                result.status = "FAILED"
+                result.error = {"code": "APPEARANCE_FAILED", "message": str(ex),
+                                "node_id": rec["id"], "node_type": "appearance"}
+                result.final_state_version = sv
+                return result
 
     result.final_state_version = sv
     return result

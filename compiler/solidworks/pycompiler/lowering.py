@@ -111,6 +111,22 @@ def lower_sketch(node, face_index=None):
     else:
         for prim in prims:
             ops.append(_profile_op(prim))
+    for txt in (node.get("texts") or []):
+        tparams = {
+            "text": str(txt["text"]),
+            "x": float(txt.get("x", 0.0)),
+            "y": float(txt.get("y", 0.0)),
+            "height": float(txt.get("height", 0.005)),
+            "font": str(txt.get("font", "Arial")),
+            "bold": bool(txt.get("bold", True)),
+            "italic": bool(txt.get("italic", False)),
+            "alignment": str(txt.get("alignment", "center")),
+            "flip_vertical": bool(txt.get("flip_vertical", False)),
+            "flip_horizontal": bool(txt.get("flip_horizontal", False)),
+            "width_factor": float(txt.get("width_factor", 1.0)),
+            "spacing": float(txt.get("spacing", 1.0)),
+        }
+        ops.append(Op("add_sketch_text", tparams, "sketch text '%s'" % tparams["text"]))
     return ops
 
 
@@ -186,6 +202,8 @@ def lower_extrude(node, up_to_face_index=None):
     extra = _thin_and_merge_extra(node)
     if node.get("reversed") is True:
         extra["reverse"] = True
+    if node.get("direction_vec") is not None:
+        extra["direction_vec"] = [float(c) for c in node["direction_vec"]]
     if end == "up_to_surface":
         if up_to_face_index is None:
             raise ValueError("up_to_surface lowering requires a resolved face index")

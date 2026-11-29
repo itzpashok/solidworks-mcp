@@ -206,6 +206,8 @@ namespace SolidworksExecution.Controllers
                 case "boundary_feature":       return _service.BoundaryFeature(request);
                 case "surface_edit":           return _service.SurfaceEdit(request);
                 case "direct_edit_face":       return _service.DirectEditFace(request);
+                case "set_appearance":         return _service.SetAppearance(request);
+                case "add_sketch_text":        return _service.AddSketchText(request);
                 default:                       return null;
             }
         }

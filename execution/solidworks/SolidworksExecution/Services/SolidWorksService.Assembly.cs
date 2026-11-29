@@ -57,6 +57,7 @@ namespace SolidworksExecution.Services
                 case "tangent": return 4;
                 case "distance": return 5;
                 case "angle": return 6;
+                case "symmetric": return 8;
                 case "lock": return 16;
                 default: return -1;
             }
@@ -505,11 +506,41 @@ namespace SolidworksExecution.Services
                         return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(), errCode, errMsg);
                     results.Add(res.ToString(Newtonsoft.Json.Formatting.None));
                 }
+                else if (analysisType == "mass" || analysisType == "mass_properties")
+                {
+                    var mp = modelDoc.Extension.CreateMassProperty() as IMassProperty;
+                    var mj = new JObject();
+                    if (mp != null)
+                    {
+                        mp.UseSystemUnits = true;
+                        mj["mass_kg"] = Math.Round(mp.Mass, 4);
+                        mj["volume_cm3"] = Math.Round(mp.Volume * 1e6, 3);
+                        mj["surface_area_cm2"] = Math.Round(mp.SurfaceArea * 1e4, 2);
+                        var com = mp.CenterOfMass as double[];
+                        if (com != null && com.Length >= 3)
+                            mj["center_of_mass_mm"] = new JArray { Math.Round(com[0] * 1000.0, 3), Math.Round(com[1] * 1000.0, 3), Math.Round(com[2] * 1000.0, 3) };
+                    }
+                    try
+                    {
+                        var box = asm.GetBox(0) as double[];
+                        if (box != null && box.Length >= 6)
+                        {
+                            mj["bbox_mm"] = new JObject
+                            {
+                                ["min"] = new JArray { Math.Round(box[0] * 1000.0, 3), Math.Round(box[1] * 1000.0, 3), Math.Round(box[2] * 1000.0, 3) },
+                                ["max"] = new JArray { Math.Round(box[3] * 1000.0, 3), Math.Round(box[4] * 1000.0, 3), Math.Round(box[5] * 1000.0, 3) },
+                                ["size"] = new JArray { Math.Round((box[3] - box[0]) * 1000.0, 3), Math.Round((box[4] - box[1]) * 1000.0, 3), Math.Round((box[5] - box[2]) * 1000.0, 3) },
+                            };
+                        }
+                    }
+                    catch { }
+                    results.Add(mj.ToString(Newtonsoft.Json.Formatting.None));
+                }
                 else
                 {
                     return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
                         "UNSUPPORTED_ANALYSIS_TYPE",
-                        $"analysis_type '{analysisType}' is not supported. Supported: components, components_flat, mates, faces, edges.");
+                        $"analysis_type '{analysisType}' is not supported. Supported: components, components_flat, mates, faces, edges, mass.");
                 }
 
                 // Read-only — no state bump (same pattern as AnalyzeModel).
@@ -820,7 +851,11 @@ namespace SolidworksExecution.Services
                         $"mate_type '{mateType}' is not supported. Supported: coincident, concentric, perpendicular, parallel, tangent, distance, angle, lock.");
                 int alignInt = MateAlignFromName(p?.Value<string>("alignment"));
                 bool flip = p?.Value<bool?>("flip") ?? false;
+                bool lockRot = p?.Value<bool?>("lock_rotation") ?? false;
                 double value = p?.Value<double?>("value") ?? 0.0;
+                double? minVal = p?.Value<double?>("min_value");
+                double? maxVal = p?.Value<double?>("max_value");
+                string symPlane = p?.Value<string>("plane") ?? "";
 
                 string aComp = p?.Value<string>("a_component");
                 string aKind = (p?.Value<string>("a_kind") ?? "face").ToLowerInvariant();
@@ -859,15 +894,31 @@ namespace SolidworksExecution.Services
                     return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
                         "SELECTION_FAILED", $"Entity selection failed (A={selA}, B={selB}).");
                 }
+                if (mateTypeInt == 8) // symmetric requires a symmetry plane (assembly datum plane)
+                {
+                    string plName = string.IsNullOrWhiteSpace(symPlane) ? "Right Plane" : symPlane;
+                    bool selP = SelectPlaneFlexible(modelDoc, plName, true, 1);
+                    if (!selP)
+                    {
+                        modelDoc.ClearSelection2(true);
+                        return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                            "PLANE_NOT_FOUND", $"Symmetry plane '{plName}' not found.");
+                    }
+                }
 
                 double dist = 0, distU = 0, distL = 0, ang = 0, angU = 0, angL = 0;
-                if (mateTypeInt == 5) { dist = value; distU = value; distL = value; }
+                if (mateTypeInt == 5)
+                {
+                    dist = value;
+                    distL = minVal.HasValue ? minVal.Value : value;
+                    distU = maxVal.HasValue ? maxVal.Value : value;
+                }
                 if (mateTypeInt == 6) { ang = value * Math.PI / 180.0; angU = ang; angL = ang; }
 
                 int errStat = 0;
                 var mate = asm.AddMate5(mateTypeInt, alignInt, flip,
                     dist, distU, distL, 0, 0, ang, angU, angL,
-                    false /* ForPositioningOnly */, false /* LockRotation */, 0 /* WidthMateOption */,
+                    false /* ForPositioningOnly */, lockRot /* LockRotation */, 0 /* WidthMateOption */,
                     out errStat);
                 modelDoc.ClearSelection2(true);
                 if (mate == null)

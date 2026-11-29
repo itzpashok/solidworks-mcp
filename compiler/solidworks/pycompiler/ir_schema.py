@@ -157,9 +157,11 @@ def validate(graph):
         elif ntype == "sketch":
             _check_datum(node, label, errors)
             profile = node.get("profile")
-            if not isinstance(profile, list) or len(profile) == 0:
-                errors.append("%s: 'profile' must be a non-empty array of primitives." % label)
-            else:
+            texts = node.get("texts")
+            has_texts = isinstance(texts, list) and len(texts) > 0
+            if (not isinstance(profile, list) or len(profile) == 0) and not has_texts:
+                errors.append("%s: 'profile' (or 'texts') must be a non-empty array." % label)
+            elif isinstance(profile, list):
                 for j, prim in enumerate(profile):
                     _check_profile_prim(prim, "%s.profile[%d]" % (label, j), errors)
             frame = node.get("frame")

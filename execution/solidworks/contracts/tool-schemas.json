@@ -134,7 +134,8 @@
         "thin_type": "string (optional, default 'mid_plane': 'one_dir' | 'opp_dir' | 'mid_plane' | 'two_dir')",
         "closed": "boolean (optional, default false: closed loft)",
         "start_tangency": "integer (optional, default 0: loft start matching type 0..3)",
-        "end_tangency": "integer (optional, default 0: loft end matching type 0..3)"
+        "end_tangency": "integer (optional, default 0: loft end matching type 0..3)",
+        "direction_vec": "string (optional world-space direction vector JSON [dx,dy,dz] for deterministic boss/cut orientation)"
       }
     },
     "output": "→ see execution-response.json"
@@ -382,7 +383,10 @@
         "y_max": "number (optional, edges mode midpoint Y max in meters)",
         "z_min": "number (optional, edges mode midpoint Z min in meters)",
         "z_max": "number (optional, edges mode midpoint Z max in meters)",
-        "limit": "integer (optional, edges mode max returned edges)"
+        "limit": "integer (optional, edges mode max returned edges)",
+        "min_length": "number (edges mode: minimum edge length in meters)",
+        "max_length": "number (edges mode: maximum edge length in meters)",
+        "convexity": "string (edges mode: convex|concave|smooth dihedral filter)"
       }
     },
     "output": "→ see execution-response.json — results encoded in CadState.Features list. mass_properties/geometry: flat 'key=value' strings. edges: a single JSON string {edge_count, edges:[{i,start,end,mid}]} (closed/circular edges also carry length). faces: a single JSON string {face_count, faces:[{i, planar, area, normal?, point?}]} (normal/point only for planar faces). features: a single consolidated JSON string {feature_count, features[], equations[]} — sketches carry a summary (counts [+circle]); NO raw segments. sketch: a single JSON string {name, sketch:{counts, segments[]}, plane} for the one named sketch. feature_map: a single JSON string {feature_count, map:[{feature, type, suppressed?, delta:{faces,edges,vertices}, consumed_edges:[{mid,len}], created_faces:[{point, normal?, planar, area}]}]} — coords in meters rounded to 6 decimals; delta/consumed/created present only for unsuppressed solid-affecting features (sketches/ref geometry are listed name+type only)."
@@ -678,7 +682,11 @@
         "a_index": "integer (required - side A entity index)",
         "b_component": "string (required - side B component Name2)",
         "b_kind": "string (optional, default 'face'): 'face' | 'edge'",
-        "b_index": "integer (required - side B entity index)"
+        "b_index": "integer (required - side B entity index)",
+        "min_value": "number (optional min bound in meters for Limit Distance mate)",
+        "max_value": "number (optional max bound in meters for Limit Distance mate)",
+        "lock_rotation": "boolean (optional, default false - lock axial rotation on concentric mates)",
+        "plane": "string (optional symmetry plane name for symmetric mate, default Right Plane)"
       }
     },
     "output": "-> see execution-response.json - Features = ['mate=<name>', 'type=...', 'error_status=...', 'a_transform=[...]', 'b_transform=[...]']"
@@ -773,7 +781,8 @@
         "section_flip": "boolean (optional, default false)",
         "hide_origins": "boolean (optional, default true: hide origins/planes/axes/sketches during capture)",
         "yaw_deg": "number (optional degrees rotation about screen Y)",
-        "pitch_deg": "number (optional degrees rotation about screen X)"
+        "pitch_deg": "number (optional degrees rotation about screen X)",
+        "zoom_padding": "number (optional zoom margin factor after ZoomToFit, default 0.86)"
       }
     },
     "output": "-> see execution-response.json - result_geometry = {file_path, view, display_mode, width, height, bytes}"
@@ -1076,5 +1085,47 @@
       }
     },
     "output": "-> execution-response.json"
+  },
+  "set_appearance": {
+    "description": "Set visual appearance / finish on the active part, a solid body, or selected faces (presets: black_oxide, dark_steel, gunmetal, machined_steel, chrome, aluminum, brass, white_engraving, anodized_red, anodized_blue).",
+    "input": {
+      "operation_id": "string (required)",
+      "state_version": "integer (required)",
+      "params": {
+        "preset": "string (optional named finish preset)",
+        "scope": "string (optional: part|body|faces, default part)",
+        "hex_color": "string (optional hex RGB e.g. #1E2024)",
+        "rgb": "string (optional JSON array [r,g,b] 0..1 or 0..255)",
+        "body_index": "integer (optional body index for scope=body)",
+        "face_indices": "string (optional JSON array of face indices for scope=faces)",
+        "feature_name": "string (optional feature name whose faces receive the appearance)",
+        "face_filter": "string (optional JSON face filter {x_min..z_max, normal})",
+        "shininess": "number (optional 0..1)",
+        "transparency": "number (optional 0..1)"
+      }
+    },
+    "output": "-> see execution-response.json"
+  },
+  "add_sketch_text": {
+    "description": "Insert sketch text into the active 2D sketch for crisp 3D engraved or embossed markings.",
+    "input": {
+      "operation_id": "string (required)",
+      "state_version": "integer (required)",
+      "params": {
+        "text": "string (required text content)",
+        "x": "number (optional X position in meters, default 0.0)",
+        "y": "number (optional Y position in meters, default 0.0)",
+        "height": "number (optional character height in meters, default 0.005)",
+        "font": "string (optional typeface name, default Arial)",
+        "bold": "boolean (optional, default true)",
+        "italic": "boolean (optional, default false)",
+        "alignment": "string (optional: left|center|right, default center)",
+        "flip_vertical": "boolean (optional, default false)",
+        "flip_horizontal": "boolean (optional, default false)",
+        "width_factor": "number (optional width scale, default 1.0)",
+        "spacing": "number (optional char spacing, default 1.0)"
+      }
+    },
+    "output": "-> see execution-response.json"
   }
 }

@@ -181,7 +181,7 @@ def open_new_assembly(template_path: str = "") -> str:
 # ---------------------------------------------------------------------------
 @mcp.tool(structured_output=False)
 def analyze_assembly(
-    analysis_type: Literal["components", "components_flat", "mates", "faces", "edges"],
+    analysis_type: Literal["components", "components_flat", "mates", "faces", "edges", "mass"],
     component: str = "",
 ) -> str:
     """Analyze the active ASSEMBLY document (read-only, does NOT change state).
@@ -242,7 +242,7 @@ def insert_component(
 @mcp.tool(structured_output=False)
 def add_mate(
     mate_type: Literal["coincident", "concentric", "perpendicular", "parallel",
-                       "tangent", "distance", "angle", "lock"],
+                       "tangent", "distance", "angle", "symmetric", "lock"],
     a_component: str,
     a_index: int,
     b_component: str,
@@ -252,12 +252,19 @@ def add_mate(
     alignment: Literal["aligned", "anti_aligned", "closest"] = "closest",
     flip: bool = False,
     value: float = 0.0,
+    min_value: float | None = None,
+    max_value: float | None = None,
+    lock_rotation: bool = False,
+    plane: str = "",
 ) -> str:
     """Add a mate between two component entities in the ACTIVE assembly.
     Entity selection is INDEX-based (robust — coordinate picks miss real geometry): each side is
     (component name from analyze_assembly(components), kind 'face'|'edge', index from
     analyze_assembly(faces|edges, component=...)).
     value: METERS for distance mates, DEGREES for angle mates (ignored otherwise).
+    min_value / max_value: optional METERS bounds for a Limit Distance mate (max_value > min_value).
+    lock_rotation: True locks axial rotation on concentric mates (fully defines fasteners).
+    plane: symmetry plane name for mate_type='symmetric' (default 'Right Plane').
     alignment 'closest' lets SolidWorks pick the nearer solution; the mates reader reports the
     RESOLVED alignment afterwards.
     Returns the mate name + both components' post-rebuild transforms — compare against the
@@ -267,8 +274,16 @@ def add_mate(
               "b_component": b_component, "b_kind": b_kind, "b_index": b_index}
     if flip:
         params["flip"] = True
+    if lock_rotation:
+        params["lock_rotation"] = True
+    if plane:
+        params["plane"] = plane
     if mate_type in ("distance", "angle"):
         params["value"] = value
+        if min_value is not None:
+            params["min_value"] = min_value
+        if max_value is not None:
+            params["max_value"] = max_value
     return _call("add_mate", params)
 
 
@@ -490,6 +505,7 @@ def extrude_feature(
     closed: bool = False,
     start_tangency: int = 0,
     end_tangency: int = 0,
+    direction_vec: str = "",
 ) -> str:
     """Extrude/feature the active sketch profile.
     feature_type='boss' (default): solid extrusion, requires depth. Set merge=False for separate solid body, thin_thickness>0 for thin-wall extrude.
@@ -530,6 +546,8 @@ def extrude_feature(
         payload["start_tangency"] = start_tangency
     if end_tangency:
         payload["end_tangency"] = end_tangency
+    if direction_vec:
+        payload["direction_vec"] = direction_vec
     return _call("extrude_feature", payload)
 
 
@@ -933,6 +951,9 @@ def analyze_model(
     y_max: float | None = None,
     z_min: float | None = None,
     z_max: float | None = None,
+    min_length: float = 0.0,
+    max_length: float = 0.0,
+    convexity: Literal["", "convex", "concave", "smooth"] = "",
     limit: int = 0,
 ) -> str:
     """Analyze the active SolidWorks part document (read-only, does NOT change state).
@@ -1002,6 +1023,12 @@ def analyze_model(
     for k_bnd, v_bnd in (("x_min", x_min), ("x_max", x_max), ("y_min", y_min), ("y_max", y_max), ("z_min", z_min), ("z_max", z_max)):
         if v_bnd is not None:
             payload[k_bnd] = v_bnd
+    if min_length > 0:
+        payload["min_length"] = min_length
+    if max_length > 0:
+        payload["max_length"] = max_length
+    if convexity:
+        payload["convexity"] = convexity
     if limit > 0:
         payload["limit"] = limit
     return _call("analyze_model", payload)
@@ -2871,13 +2898,14 @@ def hole_wizard(
 # ---------------------------------------------------------------------------
 @mcp.tool(structured_output=False)
 def screenshot(
-    view: Literal["isometric", "front", "back", "top", "bottom", "left", "right", "trimetric", "dimetric", "current"] = "isometric",
+    view: Literal["isometric", "iso_left", "iso_back", "bottom_iso", "front", "back", "top", "bottom", "left", "right", "trimetric", "dimetric", "current"] = "isometric",
     display_mode: Literal["keep", "shaded_edges", "shaded", "hlr", "hlv", "wireframe"] = "keep",
     file_path: str = "",
     output_path: str = "",
     width: Annotated[int, Field(ge=100, le=4096, description="Image width in pixels")] = 1280,
     height: Annotated[int, Field(ge=100, le=4096, description="Image height in pixels")] = 900,
     zoom_fit: bool = True,
+    zoom_padding: Annotated[float, Field(ge=0.2, le=1.5, description="Zoom margin factor after ZoomToFit (default 0.86)")] = 0.86,
     section_plane: str = "",
     section_offset: float = 0.0,
     section_flip: bool = False,
@@ -2889,8 +2917,8 @@ def screenshot(
 
     Supports live Section View (section_plane='front'|'top'|'right' or a RefPlane name, with
     section_offset in meters and section_flip) — automatically turned off after capture.
-    Also accepts either file_path or output_path, hides origins/planes/sketches cleanly
-    (hide_origins=True), and supports optional yaw_deg/pitch_deg rotation. Read-only."""
+    Uses world-Y turntable orbit for yaw_deg/pitch_deg and preset views (iso_left, iso_back, bottom_iso),
+    plus zoom_padding (default 0.86) so models are never clipped at frame edges. Read-only."""
     return _call(
         "screenshot",
         {
@@ -2900,6 +2928,7 @@ def screenshot(
             "width": width,
             "height": height,
             "zoom_fit": zoom_fit,
+            "zoom_padding": zoom_padding,
             "section_plane": section_plane,
             "section_offset": section_offset,
             "section_flip": section_flip,
@@ -3446,6 +3475,89 @@ def direct_edit_face(
             "translation": translation,
             "rotation_axis": rotation_axis,
             "rotation_origin": rotation_origin,
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# Tool: set_appearance
+# ---------------------------------------------------------------------------
+@mcp.tool(structured_output=False)
+def set_appearance(
+    preset: str = "",
+    scope: Literal["part", "body", "faces"] = "part",
+    hex_color: str = "",
+    rgb: str = "",
+    body_index: int = 0,
+    face_indices: str = "",
+    feature_name: str = "",
+    face_filter: str = "",
+    shininess: float | None = None,
+    transparency: float | None = None,
+) -> str:
+    """Set visual appearance / finish on the active part, a solid body, or selected faces.
+
+    Presets: black_oxide, dark_steel, gunmetal, machined_steel, chrome, aluminum, brass,
+    white_engraving, anodized_red, anodized_blue.
+    Or pass hex_color='#1E2024' or rgb='[0.13,0.14,0.16]'.
+    For scope='faces', target via face_indices='[0,3]', feature_name='Cut-Extrude5', or face_filter JSON."""
+    payload: dict = {"scope": scope, "body_index": body_index}
+    if preset:
+        payload["preset"] = preset
+    if hex_color:
+        payload["hex"] = hex_color
+    if rgb:
+        payload["rgb"] = json.loads(rgb)
+    if face_indices:
+        payload["face_indices"] = face_indices
+    if feature_name:
+        payload["feature_name"] = feature_name
+    if face_filter:
+        payload["face_filter"] = face_filter
+    if shininess is not None:
+        payload["shininess"] = shininess
+    if transparency is not None:
+        payload["transparency"] = transparency
+    return _call("set_appearance", payload)
+
+
+# ---------------------------------------------------------------------------
+# Tool: add_sketch_text
+# ---------------------------------------------------------------------------
+@mcp.tool(structured_output=False)
+def add_sketch_text(
+    text: str,
+    x: float = 0.0,
+    y: float = 0.0,
+    height: Annotated[float, Field(gt=0, description="Character height in METERS (e.g. 0.006 = 6mm)")] = 0.005,
+    font: str = "Arial",
+    bold: bool = True,
+    italic: bool = False,
+    alignment: Literal["left", "center", "right"] = "center",
+    flip_vertical: bool = False,
+    flip_horizontal: bool = False,
+    width_factor: float = 1.0,
+    spacing: float = 1.0,
+) -> str:
+    """Insert sketch text into the active 2D sketch for crisp engraving or embossed markings.
+
+    Follow with extrude_feature(feature_type='cut', depth=0.0003) to engrave into a face,
+    and optionally set_appearance(scope='faces', feature_name=..., preset='white_engraving')."""
+    return _call(
+        "add_sketch_text",
+        {
+            "text": text,
+            "x": x,
+            "y": y,
+            "height": height,
+            "font": font,
+            "bold": bold,
+            "italic": italic,
+            "alignment": alignment,
+            "flip_vertical": flip_vertical,
+            "flip_horizontal": flip_horizontal,
+            "width_factor": width_factor,
+            "spacing": spacing,
         },
     )
 

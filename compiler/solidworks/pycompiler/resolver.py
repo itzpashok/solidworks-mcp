@@ -449,6 +449,18 @@ def resolve_edges_by_filter(port, state_version, edge_filter, node_id=None):
         params["near"] = json.dumps([float(c) for c in edge_filter["near"]])
         if edge_filter.get("k") is not None:
             params["k"] = int(edge_filter["k"])
+    if edge_filter.get("axis") is not None:
+        ax = edge_filter["axis"]
+        if isinstance(ax, str):
+            ax_map = {"x": [1.0, 0.0, 0.0], "y": [0.0, 1.0, 0.0], "z": [0.0, 0.0, 1.0]}
+            ax = ax_map.get(ax.lower(), [0.0, 1.0, 0.0])
+        params["axis"] = json.dumps([float(c) for c in ax])
+    if edge_filter.get("min_length") is not None:
+        params["min_length"] = float(edge_filter["min_length"])
+    if edge_filter.get("max_length") is not None:
+        params["max_length"] = float(edge_filter["max_length"])
+    if edge_filter.get("convexity"):
+        params["convexity"] = str(edge_filter["convexity"])
     for bnd in ("x_min", "x_max", "y_min", "y_max", "z_min", "z_max"):
         if edge_filter.get(bnd) is not None:
             params[bnd] = float(edge_filter[bnd])
