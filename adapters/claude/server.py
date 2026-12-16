@@ -242,7 +242,7 @@ def insert_component(
 @mcp.tool(structured_output=False)
 def add_mate(
     mate_type: Literal["coincident", "concentric", "perpendicular", "parallel",
-                       "tangent", "distance", "angle", "symmetric", "lock"],
+                       "tangent", "distance", "angle", "symmetric", "gear", "width", "screw", "lock"],
     a_component: str,
     a_index: int,
     b_component: str,
@@ -256,15 +256,18 @@ def add_mate(
     max_value: float | None = None,
     lock_rotation: bool = False,
     plane: str = "",
+    gear_ratio_num: float = 1.0,
+    gear_ratio_den: float = 1.0,
 ) -> str:
     """Add a mate between two component entities in the ACTIVE assembly.
     Entity selection is INDEX-based (robust — coordinate picks miss real geometry): each side is
     (component name from analyze_assembly(components), kind 'face'|'edge', index from
     analyze_assembly(faces|edges, component=...)).
-    value: METERS for distance mates, DEGREES for angle mates (ignored otherwise).
+    value: METERS for distance/screw (pitch m/rev), DEGREES for angle mates (ignored otherwise).
     min_value / max_value: optional METERS bounds for a Limit Distance mate (max_value > min_value).
     lock_rotation: True locks axial rotation on concentric mates (fully defines fasteners).
     plane: symmetry plane name for mate_type='symmetric' (default 'Right Plane').
+    gear_ratio_num / gear_ratio_den: ratio for mate_type='gear' (e.g. 2.0 / 1.0).
     alignment 'closest' lets SolidWorks pick the nearer solution; the mates reader reports the
     RESOLVED alignment afterwards.
     Returns the mate name + both components' post-rebuild transforms — compare against the
@@ -278,12 +281,15 @@ def add_mate(
         params["lock_rotation"] = True
     if plane:
         params["plane"] = plane
-    if mate_type in ("distance", "angle"):
+    if mate_type in ("distance", "angle", "screw"):
         params["value"] = value
         if min_value is not None:
             params["min_value"] = min_value
         if max_value is not None:
             params["max_value"] = max_value
+    if mate_type == "gear":
+        params["gear_ratio_num"] = gear_ratio_num
+        params["gear_ratio_den"] = gear_ratio_den
     return _call("add_mate", params)
 
 
@@ -609,6 +615,7 @@ def add_edge_feature(
     feature_name: str = "",
     edge_type: Literal["", "circle", "line"] = "",
     on_face_index: int = -1,
+    skip_failed: bool = False,
 ) -> str:
     """Apply a 3D edge modifier to solid body edges (post-extrusion). Distinct from sketch fillet/chamfer.
     feature_type='fillet': rounds selected edge(s) with given radius_or_distance.
@@ -640,6 +647,8 @@ def add_edge_feature(
             params["on_face_index"] = on_face_index
     if tangent_propagate is not None:
         params["tangent_propagate"] = tangent_propagate
+    if skip_failed:
+        params["skip_failed"] = True
     if feature_type == "chamfer":
         params["chamfer_type"] = chamfer_type
         params["angle"] = angle
@@ -954,6 +963,7 @@ def analyze_model(
     min_length: float = 0.0,
     max_length: float = 0.0,
     convexity: Literal["", "convex", "concave", "smooth"] = "",
+    planar_only: bool = False,
     limit: int = 0,
 ) -> str:
     """Analyze the active SolidWorks part document (read-only, does NOT change state).
@@ -1029,6 +1039,8 @@ def analyze_model(
         payload["max_length"] = max_length
     if convexity:
         payload["convexity"] = convexity
+    if planar_only:
+        payload["planar_only"] = True
     if limit > 0:
         payload["limit"] = limit
     return _call("analyze_model", payload)
@@ -2705,12 +2717,28 @@ def _run_graph(graph_obj, fresh_document, rollback_on_error: bool = False):
     except Exception as ex:  # noqa: BLE001
         return f"FAILED | COMPILER_UNAVAILABLE | {ex}", False, _state_version
 
+    use_perf = isinstance(graph_obj, dict) and len(graph_obj.get("nodes") or []) >= 4
+    if use_perf:
+        try:
+            _call_raw("set_performance_mode", {
+                "enabled": True, "freeze_graphics": True, "freeze_tree": True, "command_in_progress": False
+            })
+        except Exception:  # noqa: BLE001
+            use_perf = False
+
     try:
         result = run_feature_graph(graph_obj)
     except Exception as ex:  # noqa: BLE001
         sv = _resync_state_version()
         return (f"FAILED | UNEXPECTED | {type(ex).__name__}: {ex} | state_version resynced to {sv}",
                 False, sv)
+    finally:
+        if use_perf:
+            try:
+                _resync_state_version()
+                _call_raw("set_performance_mode", {"enabled": False, "redraw": True, "rebuild": False})
+            except Exception:  # noqa: BLE001
+                pass
 
     summary = result.summary()
     if rollback_on_error and result.status != "COMPLETED":
@@ -3560,6 +3588,213 @@ def add_sketch_text(
             "spacing": spacing,
         },
     )
+
+
+# ---------------------------------------------------------------------------
+# Tool: set_performance_mode (v1.3.0)
+# ---------------------------------------------------------------------------
+@mcp.tool(structured_output=False)
+def set_performance_mode(
+    enabled: bool = True,
+    freeze_graphics: bool = True,
+    freeze_tree: bool = True,
+    command_in_progress: bool = False,
+    redraw: bool = True,
+    rebuild: bool = False,
+) -> str:
+    """Toggle SolidWorks batch performance mode (freeze graphics viewport and FeatureManager tree).
+
+    Turn enabled=True before bulk feature/sketch/assembly sequences for 3-5x speedup, then
+    enabled=False (redraw=True) when finished. Automatically restored before screenshots/saves."""
+    return _call(
+        "set_performance_mode",
+        {
+            "enabled": enabled,
+            "freeze_graphics": freeze_graphics,
+            "freeze_tree": freeze_tree,
+            "command_in_progress": command_in_progress,
+            "redraw": redraw,
+            "rebuild": rebuild,
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# Tool: manage_document_units (v1.3.0)
+# ---------------------------------------------------------------------------
+@mcp.tool(structured_output=False)
+def manage_document_units(
+    action: Literal["get", "set"] = "get",
+    unit_system: Literal["", "mmgs", "ips", "mks", "cgs"] = "",
+    decimal_places: int | None = None,
+) -> str:
+    """Inspect or configure the active document's unit system (MMGS, IPS, MKS, CGS) and linear decimal precision.
+
+    Note: API coordinates are always SI meters/radians regardless of UI display units."""
+    payload: dict = {"action": action}
+    if unit_system:
+        payload["unit_system"] = unit_system
+    if decimal_places is not None:
+        payload["decimal_places"] = decimal_places
+    return _call("manage_document_units", payload)
+
+
+# ---------------------------------------------------------------------------
+# Tool: custom_properties (v1.3.0)
+# ---------------------------------------------------------------------------
+@mcp.tool(structured_output=False)
+def custom_properties(
+    action: Literal["list", "get", "set", "batch_set", "delete"] = "list",
+    config: str = "",
+    name: str = "",
+    value: str = "",
+    prop_type: Literal["text", "number", "int", "date", "yesno"] = "text",
+    properties_json: str = "",
+) -> str:
+    """Read, write, batch-update, or delete SolidWorks Custom Properties (file-level or per-configuration).
+
+    Essential for filling GOST/ESKD/ISO title blocks (PartNo, Description, Material, Mass, Designer, Revision)
+    and BOM tables. For batch_set pass properties_json='{\"PartNo\":\"CV155125\",\"Designer\":\"AI\"}'. """
+    payload: dict = {"action": action, "config": config, "prop_type": prop_type}
+    if name:
+        payload["name"] = name
+    if value or action == "set":
+        payload["value"] = value
+    if properties_json:
+        payload["properties_json"] = properties_json
+    return _call("custom_properties", payload)
+
+
+# ---------------------------------------------------------------------------
+# Tool: get_bom (v1.3.0)
+# ---------------------------------------------------------------------------
+@mcp.tool(structured_output=False)
+def get_bom(
+    include_suppressed: bool = False,
+    include_custom_properties: bool = True,
+) -> str:
+    """Extract a structured Bill of Materials (BOM) from the active ASSEMBLY document (read-only).
+
+    Groups identical part+configuration occurrences with exact qty, unit_mass_kg, total_mass_kg,
+    material, custom_properties, instance names, and total_assembly_mass_kg."""
+    return _call(
+        "get_bom",
+        {
+            "include_suppressed": include_suppressed,
+            "include_custom_properties": include_custom_properties,
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# Tool: transform_body (v1.3.0)
+# ---------------------------------------------------------------------------
+@mcp.tool(structured_output=False)
+def transform_body(
+    operation: Literal["move_copy", "move", "rotate", "copy", "scale"] = "move_copy",
+    body_indices: str = "[0]",
+    dx: float = 0.0,
+    dy: float = 0.0,
+    dz: float = 0.0,
+    rx_deg: float = 0.0,
+    ry_deg: float = 0.0,
+    rz_deg: float = 0.0,
+    origin_x: float = 0.0,
+    origin_y: float = 0.0,
+    origin_z: float = 0.0,
+    copy: bool = False,
+    copy_count: int = 1,
+    scale_x: float = 1.0,
+    scale_y: float = 1.0,
+    scale_z: float = 1.0,
+    about: Literal["centroid", "origin"] = "centroid",
+) -> str:
+    """Move, rotate, copy, or scale solid body(ies) in the active PART document (InsertMoveCopyBody2 / InsertScale).
+
+    All translations/origins in METERS, rotations in DEGREES. Use body_indices='[0]' from analyze_model(bodies)."""
+    return _call(
+        "transform_body",
+        {
+            "operation": operation,
+            "body_indices": body_indices,
+            "dx": dx, "dy": dy, "dz": dz,
+            "rx_deg": rx_deg, "ry_deg": ry_deg, "rz_deg": rz_deg,
+            "origin_x": origin_x, "origin_y": origin_y, "origin_z": origin_z,
+            "copy": copy, "copy_count": copy_count,
+            "scale_x": scale_x, "scale_y": scale_y, "scale_z": scale_z,
+            "about": about,
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# Tool: wrap_feature (v1.3.0)
+# ---------------------------------------------------------------------------
+@mcp.tool(structured_output=False)
+def wrap_feature(
+    face_index: int,
+    wrap_type: Literal["emboss", "deboss", "scribe"] = "deboss",
+    thickness: Annotated[float, Field(gt=0, description="Wrap emboss/deboss depth in METERS (e.g. 0.0005 = 0.5mm)")] = 0.0005,
+    reverse: bool = False,
+    sketch_name: str = "",
+) -> str:
+    """Wrap a 2D sketch or sketch text onto a cylindrical, conical, or curved face (InsertWrapFeature2).
+
+    Ideal for curved text engravings, graduated dials, cam slots, and knurled logos on cylinders.
+    Pass face_index from analyze_model(faces); uses active sketch if sketch_name is omitted."""
+    return _call(
+        "wrap_feature",
+        {
+            "face_index": face_index,
+            "wrap_type": wrap_type,
+            "thickness": thickness,
+            "reverse": reverse,
+            "sketch_name": sketch_name,
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# Tool: curve_through_xyz (v1.3.0)
+# ---------------------------------------------------------------------------
+@mcp.tool(structured_output=False)
+def curve_through_xyz(
+    points: str,
+) -> str:
+    """Create a smooth 3D reference spline curve through exact 3D XYZ coordinates (meters).
+
+    points: JSON array of >= 2 points, flat '[x1,y1,z1,x2,y2,z2,...]' or nested '[[x1,y1,z1],...]'.
+    Use the returned curve feature name as path_sketch in extrude_feature(sweep) or guide_curves in loft."""
+    return _call("curve_through_xyz", {"points": points})
+
+
+# ---------------------------------------------------------------------------
+# Tool: assembly_component_control (v1.3.0)
+# ---------------------------------------------------------------------------
+@mcp.tool(structured_output=False)
+def assembly_component_control(
+    component: str,
+    action: Literal["fix", "float", "suppress", "unsuppress", "hide", "show", "delete", "set_config", "move_transform"],
+    config: str = "",
+    transform_json: str = "",
+    dx: float = 0.0,
+    dy: float = 0.0,
+    dz: float = 0.0,
+) -> str:
+    """Control component state and kinematics in the active ASSEMBLY document.
+
+    Actions: fix/float, suppress/unsuppress, hide/show, delete, set_config (requires config),
+    or move_transform (relative dx/dy/dz in meters or full 13-element transform_json for kinematic checks)."""
+    payload: dict = {"component": component, "action": action}
+    if config:
+        payload["config"] = config
+    if transform_json:
+        payload["transform_json"] = transform_json
+    if dx or dy or dz:
+        payload["dx"] = dx
+        payload["dy"] = dy
+        payload["dz"] = dz
+    return _call("assembly_component_control", payload)
 
 
 # ---------------------------------------------------------------------------

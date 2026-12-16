@@ -339,6 +339,7 @@ namespace SolidworksExecution.Services
                 if (modelDoc == null)
                     return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
                         "NO_ACTIVE_DOCUMENT", "No active document found in SolidWorks.");
+                EnsureInteractiveUi(modelDoc);
 
                 // Switch view orientation (swStandardViews_e inlined ints: 1=Front..9=Dimetric; -2=turntable preset)
                 int viewId = -1;
@@ -585,6 +586,7 @@ namespace SolidworksExecution.Services
                 if (modelDoc == null)
                     return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
                         "NO_ACTIVE_DOCUMENT", "No active document found in SolidWorks.");
+                EnsureInteractiveUi(modelDoc);
 
                 if (string.IsNullOrWhiteSpace(filePath))
                 {
@@ -886,10 +888,100 @@ namespace SolidworksExecution.Services
                 if (surfs != null) surfaceCount = surfs.Length;
             }
 
-            bool healthy = errors.Count == 0 && bodyFaults.Count == 0;
-            return new JObject
+            // Assembly health diagnostics: component constrained status + mate errors!
+            JObject asmHealth = null;
+            if (modelDoc is IAssemblyDoc asmDoc)
+            {
+                var fixedList = new JArray();
+                var fullyList = new JArray();
+                var underList = new JArray();
+                var overList = new JArray();
+                var mateErrors = new JArray();
+                int totalMates = 0;
+
+                try
+                {
+                    object[] comps = asmDoc.GetComponents(true) as object[];
+                    if (comps != null)
+                    {
+                        foreach (var c in comps)
+                        {
+                            var comp = c as IComponent2;
+                            if (comp == null || comp.IsSuppressed()) continue;
+                            if (comp.IsFixed())
+                            {
+                                fixedList.Add(comp.Name2);
+                                continue;
+                            }
+                            int cst = comp.GetConstrainedStatus();
+                            // swConstrainedStatus_e (verified from SolidWorks.Interop.swconst.dll):
+                            // 1=Unknown, 2=UnderConstrained, 3=FullyConstrained, 4=OverConstrained, 5=NoSolution, 6=InvalidSolution, 7=AutosolveOff
+                            if (cst == (int)swConstrainedStatus_e.swFullyConstrained)
+                                fullyList.Add(comp.Name2);
+                            else if (cst == (int)swConstrainedStatus_e.swOverConstrained
+                                  || cst == (int)swConstrainedStatus_e.swNoSolution
+                                  || cst == (int)swConstrainedStatus_e.swInvalidSolution)
+                                overList.Add(comp.Name2);
+                            else
+                                underList.Add(comp.Name2);
+                        }
+                    }
+
+                    var feat = modelDoc.FirstFeature() as IFeature;
+                    int guard = 0;
+                    while (feat != null && guard++ < 5000)
+                    {
+                        if ((feat.GetTypeName2() ?? "") == "MateGroup")
+                        {
+                            var sub = feat.GetFirstSubFeature() as IFeature;
+                            int sg = 0;
+                            while (sub != null && sg++ < 2000)
+                            {
+                                if (sub.GetSpecificFeature2() is IMate2)
+                                {
+                                    totalMates++;
+                                    bool mw = false;
+                                    int mec = sub.GetErrorCode2(out mw);
+                                    if (mec != 0)
+                                    {
+                                        mateErrors.Add(new JObject
+                                        {
+                                            ["mate"] = sub.Name,
+                                            ["code"] = mec,
+                                            ["warning"] = mw
+                                        });
+                                    }
+                                }
+                                sub = sub.GetNextSubFeature() as IFeature;
+                            }
+                        }
+                        feat = feat.GetNextFeature() as IFeature;
+                    }
+                }
+                catch { }
+
+                asmHealth = new JObject
+                {
+                    ["total_mates"] = totalMates,
+                    ["mate_error_count"] = mateErrors.Count,
+                    ["mate_errors"] = mateErrors,
+                    ["fixed_count"] = fixedList.Count,
+                    ["fully_defined_count"] = fullyList.Count,
+                    ["under_defined_count"] = underList.Count,
+                    ["over_defined_count"] = overList.Count,
+                    ["fixed"] = fixedList,
+                    ["fully_defined"] = fullyList,
+                    ["under_defined"] = underList,
+                    ["over_defined"] = overList
+                };
+            }
+
+            bool healthy = errors.Count == 0 && bodyFaults.Count == 0
+                && (asmHealth == null || (asmHealth.Value<int>("mate_error_count") == 0 && asmHealth.Value<int>("over_defined_count") == 0));
+            var res = new JObject
             {
                 ["healthy"] = healthy,
+                ["document_type"] = (modelDoc is IAssemblyDoc) ? "ASSEMBLY" : ((modelDoc is IDrawingDoc) ? "DRAWING" : "PART"),
                 ["solid_bodies"] = solidCount,
                 ["surface_bodies"] = surfaceCount,
                 ["error_count"] = errors.Count,
@@ -899,6 +991,8 @@ namespace SolidworksExecution.Services
                 ["warnings"] = warnings,
                 ["body_faults"] = bodyFaults
             };
+            if (asmHealth != null) res["assembly"] = asmHealth;
+            return res;
         }
 
         public ExecutionResponse CheckModelHealth(ToolRequest request)
@@ -920,6 +1014,7 @@ namespace SolidworksExecution.Services
                 if (modelDoc == null)
                     return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
                         "NO_ACTIVE_DOCUMENT", "No active document found in SolidWorks.");
+                EnsureInteractiveUi(modelDoc);
 
                 var health = ComputeModelHealth(modelDoc);
 
@@ -1030,6 +1125,7 @@ namespace SolidworksExecution.Services
                 if (modelDoc == null)
                     return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
                         "NO_ACTIVE_DOCUMENT", "No active document found in SolidWorks.");
+                EnsureInteractiveUi(modelDoc);
 
                 int appliedCount = 0;
                 if (scope == "part")

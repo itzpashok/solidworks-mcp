@@ -36,8 +36,10 @@ namespace SolidworksExecution.Services
                 case 5: return "distance";
                 case 6: return "angle";
                 case 8: return "symmetric";
+                case 10: return "gear";
                 case 11: return "width";
                 case 16: return "lock";
+                case 17: return "screw";
                 case 20: return "coordinate";
                 case 21: return "slot";
                 case 22: return "hinge";
@@ -58,7 +60,10 @@ namespace SolidworksExecution.Services
                 case "distance": return 5;
                 case "angle": return 6;
                 case "symmetric": return 8;
+                case "gear": return 10;
+                case "width": return 11;
                 case "lock": return 16;
+                case "screw": return 17;
                 default: return -1;
             }
         }
@@ -907,17 +912,28 @@ namespace SolidworksExecution.Services
                 }
 
                 double dist = 0, distU = 0, distL = 0, ang = 0, angU = 0, angL = 0;
+                double gearRatioNum = p?.Value<double?>("gear_ratio_num") ?? 1.0;
+                double gearRatioDen = p?.Value<double?>("gear_ratio_den") ?? 1.0;
                 if (mateTypeInt == 5)
                 {
                     dist = value;
                     distL = minVal.HasValue ? minVal.Value : value;
                     distU = maxVal.HasValue ? maxVal.Value : value;
                 }
-                if (mateTypeInt == 6) { ang = value * Math.PI / 180.0; angU = ang; angL = ang; }
+                else if (mateTypeInt == 6) { ang = value * Math.PI / 180.0; angU = ang; angL = ang; }
+                else if (mateTypeInt == 19)
+                {
+                    // swMateSCREW: GearRatioNumerator = pitch (meters/rev), GearRatioDenominator = 1.0 (or revolutions/meter)
+                    gearRatioNum = value > 0 ? value : 0.0025;
+                    gearRatioDen = 1.0;
+                }
 
                 int errStat = 0;
                 var mate = asm.AddMate5(mateTypeInt, alignInt, flip,
-                    dist, distU, distL, 0, 0, ang, angU, angL,
+                    dist, distU, distL,
+                    (mateTypeInt == 10 || mateTypeInt == 19) ? gearRatioNum : 0.0,
+                    (mateTypeInt == 10 || mateTypeInt == 19) ? gearRatioDen : 0.0,
+                    ang, angU, angL,
                     false /* ForPositioningOnly */, lockRot /* LockRotation */, 0 /* WidthMateOption */,
                     out errStat);
                 modelDoc.ClearSelection2(true);

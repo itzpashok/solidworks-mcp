@@ -32,6 +32,7 @@ $csFiles = @(
   "Services\SolidWorksService.Metrology.cs",
   "Services\SolidWorksService.Parametrics.cs",
   "Services\SolidWorksService.Surfacing.cs",
+  "Services\SolidWorksService.Productivity.cs",
   "Startup.cs"
 ) | ForEach-Object { Join-Path $projDir $_ }
 

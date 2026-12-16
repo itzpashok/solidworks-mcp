@@ -4,6 +4,52 @@
 
 ---
 
+## [1.3.0] — 2026-12-17
+
+Крупный инженерный релиз **стабильности COM-слоя, ускорения пакетных операций, точности размеров/массы и 8 новых CAD/сборочных инструментов** (расширение с **71 до 79 MCP-инструментов**), основанный на лучших практиках SolidWorks 2025/2026 API.
+
+### Стабильность COM и защита от вылетов / зависаний
+- **Win32 `IOleMessageFilter` (`Infrastructure/StaExecutor.cs`):** на выделенном `SolidWorksStaThread` регистрируется нативный COM-фильтр `CoRegisterMessageFilter` — при временной занятости SolidWorks (`SERVERCALL_RETRYLATER` / `RPC_E_CALL_REJECTED`) вызов автоматически и мягко повторяется каждые 150 мс до 45 с без падения и без блокировки очереди сообщений Windows.
+- **Автоповтор временных COM-сбоев (`Controllers/ToolController.cs`):** добавлена 4-кратная ретрай-обёртка на транзиентные коды занятости SolidWorks (`0x80010001`, `0x80010005`, `0x8001010A`, `0x800AC472`).
+- **Кэшируемое STA-подключение (`Services/SolidWorksService.cs`):** кэширование активной COM-ссылки `_sharedSw` с мгновенной проверкой живучести `IsSwAlive()` и автосбросом при перезапуске процесса — повторный `ensure_ready` выполняется за **3–4 мс** (вместо повторного ROT-поиска).
+- **Автоочистка зомби-процессов `SLDWORKS` (`EnsureReady`):** если в памяти зависли безоконные процессы SolidWorks (`MainWindowHandle == 0 && MainWindowTitle == ""`), сервер безопасно очищает их перед чистым запуском вместо ложной блокировки.
+- **Гарантированное восстановление UI (`EnsureInteractiveUi`):** автоматический возврат `EnableGraphicsUpdate = true`, `EnableFeatureTree = true` и `CommandInProgress = false` перед скриншотами, ортокартами, сохранением и закрытием документов.
+
+### Ускорение работы (3–6× на сложных деталях и графах)
+- **Новый инструмент `set_performance_mode` (`Services/SolidWorksService.Productivity.cs`):** пакетное замораживание перерисовки вьюпорта (`IModelView.EnableGraphicsUpdate = false`) и дерева построения (`FeatureManager.EnableFeatureTree = false`) с гарантированным восстановлением и перерисовкой.
+- **Автоматический performance-mode в `submit_feature_graph` (`adapters/claude/server.py`):** многошаговые графы (`>= 4` узлов) автоматически исполняются под `set_performance_mode(enabled=True)` в блоке `try/finally`.
+- **`SketchManager.DisplayWhenAdded = false` (`Services/SolidWorksService.Sketch.cs`):** отключена поштучная перерисовка каждого сегмента в `add_sketch_entities` и `replace_sketch_geometry` (совместно с `AddToDB = true`).
+- **Быстрая предфильтрация `analyze_model("faces", planar_only=True, axis=...)` (`Services/SolidWorksService.Analyze.cs`, `pycompiler/resolver.py`):** проверка `IsPlane()` и `Normal` выполняется ДО тяжёлых `GetArea()` / `GetUVBounds()` / `Evaluate()` (с сохранением стабильной нумерации индексов граней) — ускорение в **5–6×** на деталях с 1500+ гранями гравировки (`01_Vise_Base.SLDPRT`: **5,8 с** вместо 30–40 с).
+- **Исправлен баг фильтра `axis` без `near` (`Analyze.cs`):** ранее `axis` в `analyze_model("faces")` и `analyze_model("edges")` игнорировался, если не был передан `near`.
+
+### Точность размеров, устойчивость операций и диагностика
+- **Точный `direction_vec` для граней и плоскостей (`Services/SolidWorksService.Features.cs`):** инспекция `ISketch.GetReferenceEntity(ref refType)` отличает эскиз на грани (`swSelFACES`) от эскиза на опорной плоскости (`RefPlane`) и безошибочно выбирает направление выреза/вытягивания (проверено на живых моделях: погрешность объёма **0,0002 см³**).
+- **Отказоустойчивые скругления и фаски `add_edge_feature(..., skip_failed=True)` (`Features.cs`):** если пакетный `FeatureFillet3` / `InsertFeatureChamfer` падает из-за одного проблемного ребра, включается поочерёдный обход рёбер с отчётом `applied_count`, `skipped_count`, `skipped_indices` и `features`.
+- **Диагностика сборок в `check_model_health` (`Services/SolidWorksService.Visual.cs`):** поддержка `.SLDASM` с точным чтением `swConstrainedStatus_e` (`fixed`, `fully_defined`, `under_defined`, `over_defined`) и проверкой всех сопряжений `MateGroup` (`total_mates`, `mate_errors`).
+- **Масса и проверка массы в `inspect_dimensions_summary` (`Services/SolidWorksService.Metrology.cs`):** добавлены поля `mass_kg`, `volume_cm3`, `surface_area_cm2`, `center_of_mass_mm`, `material_name`, а также поддержка проверок `kind="mass_kg"` (`expected_kg`/`tol_kg`) и `kind="bbox"` с `axis`.
+- **Механические сопряжения в `add_mate` (`Services/SolidWorksService.Assembly.cs`):** добавлены типы **`gear`** (`swMateGEAR = 10`), **`width`** (`swMateWIDTH = 11`) и **`screw`** (`swMateSCREW = 17`) с параметрами передаточного отношения `gear_ratio_num` / `gear_ratio_den`.
+
+### Новые MCP-инструменты (+8 инструментов: 71 → 79)
+1. **`set_performance_mode`** — управление режимом пакетного ускорения (заморозка графики и дерева FeatureManager).
+2. **`manage_document_units`** — чтение и настройка системы единиц активного документа (`MMGS`, `IPS`, `MKS`, `CGS`) и количества знаков после запятой.
+3. **`custom_properties`** — чтение, запись, пакетная запись (`batch_set`) и удаление свойств файла / конфигураций (для штампов ЕСКД/ГОСТ/ISO и спецификаций, с живым вычислением выражений вроде `"SW-Mass"`).
+4. **`get_bom`** — извлечение структурированной спецификации (BOM) из активной сборки `.SLDASM` с группировкой по детали+конфигурации, количеством, материалом, массой штуки/позиции, общей массой сборки и пользовательскими свойствами.
+5. **`transform_body`** — перемещение, поворот, копирование и масштабирование твёрдых тел в многотельных деталях (`InsertMoveCopyBody2` / `InsertScale`).
+6. **`wrap_feature`** — перенос (`emboss` / `deboss` / `scribe`) 2D-эскиза или текста на цилиндрическую, коническую или криволинейную грань (`InsertWrapFeature2` с автофоллбэком `SplineSurface`).
+7. **`curve_through_xyz`** — построение точной 3D-кривой (сплайна) через массив XYZ-координат (`InsertCurveFileBegin/Point/End`) для 3D-траекторий и направляющих лофта/свипа.
+8. **`assembly_component_control`** — управление компонентами сборки (`fix`, `float`, `suppress`, `unsuppress`, `hide`, `show`, `delete`, `set_config`, `move_transform` для кинематических проверок).
+
+### Верификация
+- Офлайн-контракты: `test_schema_contract.py` (**79/79 tools** + **13 resources + 1 template**), `test_ir_schema_contract.py` (**24 sets / 131 tokens**), `test_execution_client_http.py`, `test_compiler.py` (**59/59 passed**).
+- Полный живой прогон в **SolidWorks 2025 SP5 (33.5.0 RU)** (`31 с`, 0 вылетов, 0 ошибок):
+  - `ensure_ready` (кэш **3,9 мс**), `manage_document_units` (MMGS/3 знака), `set_performance_mode` (12-фичевая деталь за **4,13 с**);
+  - `direction_vec` на грани и опорной плоскости: объём `165,6440` vs `165,6438 см³` (`err = 0,0002 см³`);
+  - `add_edge_feature(skip_failed=True)`, `custom_properties` (`"SW-Mass"` → `0.81`), `curve_through_xyz` (`Кривая1`), `inspect_dimensions_summary` (`all_passed=True`, `mass_kg=0,82378`), `transform_body` (`copy+move` + `scale`), `wrap_feature` (`Перенос1` на цилиндре за **0,59 с**);
+  - `01_Vise_Base.SLDPRT` (1500+ граней гравировки): `analyze_model(faces, planar_only=True, axis=[0,0,1])` за **5,815 с**;
+  - `CV155125_Vise.SLDASM`: `check_model_health` за **0,48 с** (`healthy=True`, `27/27` сопряжений, `0` ошибок, `1` fixed, `10` fully defined, `1` under-defined, `0` over-defined), `get_bom` за **0,17 с** (`7` уникальных позиций, `12` экземпляров, точная масса `6,8499 кг`), `assembly_component_control` (`hide`/`show`/`move_transform`) + `check_interference` = `0` коллизий.
+
+---
+
 ## [1.2.0] — 2026-11-30
 
 Релиз реалистичной визуализации, 3D-гравировки, кинематических сопряжений сборок и детерминированного геометрического управления: расширение с **69 до 71 MCP-инструмента**, 10 встроенных пресетов покрытий, настоящая 3D-гравировка текста, симметричные и граничные сопряжения сборок, фильтрация рёбер по выпуклости и исправленная turntable-камера.

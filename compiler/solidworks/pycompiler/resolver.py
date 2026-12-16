@@ -165,17 +165,23 @@ _DATUM_AXIS = {"front": (0.0, 0.0, 1.0), "top": (0.0, 1.0, 0.0), "right": (1.0, 
 def resolve_face_on_plane(port, state_version, datum, offset, node_id=None):
     """An EXISTING planar face lying ON the (datum, offset) plane -> face index, or None.
 
-    Preference order for an offset sketch (decided with the user, 2026-07-05): sketch ON the
-    face when one exists there — matching how the original was authored and avoiding scaffolding
-    planes; create a reference plane only when no face lies on that plane. Among coplanar
-    candidates the LARGEST face wins (most robust support; they share the same plane anyway).
-    Unlike the anchor resolvers, None is a NORMAL outcome (no body yet / plane in empty space) —
-    the caller falls back to add_reference_geometry."""
-    try:
-        data = _analyze_payload(port, state_version, "faces", node_id, "resolve_face_on_plane")
-    except FeatureError:
-        return None  # e.g. first sketch, no solid body yet
+    Uses server-side planar_only + axis pre-filtering (v1.3.0) so parts with hundreds of
+    engraved/curved faces resolve in milliseconds while preserving exact face indices."""
     axis = _DATUM_AXIS[datum]
+    try:
+        resp = port.execute(
+            "analyze_model",
+            {"analysis_type": "faces", "name": "", "axis": json.dumps(list(axis)), "planar_only": True},
+            state_version,
+        )
+        if resp.get("status") != "COMPLETED":
+            return None
+        feats = (resp.get("cadState") or {}).get("features") or []
+        if not feats:
+            return None
+        data = json.loads(feats[0])
+    except Exception:
+        return None  # e.g. first sketch, no solid body yet
     best = None  # (area, face_index)
     for f in data.get("faces") or []:
         if not f.get("planar"):

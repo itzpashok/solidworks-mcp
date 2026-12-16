@@ -230,7 +230,8 @@ namespace SolidworksExecution.Services
                     double[] near = ParseVec3(p?.Value<string>("near"));
                     double[] axis = ParseVec3(p?.Value<string>("axis"));
                     int k = p?.Value<int?>("k") ?? 0;
-                    JObject faceAnalysis = ReadFaces(partDoc, near, k, axis);
+                    bool planarOnly = p?.Value<bool?>("planar_only") ?? false;
+                    JObject faceAnalysis = ReadFaces(partDoc, near, k, axis, planarOnly);
                     results.Add(faceAnalysis.ToString(Newtonsoft.Json.Formatting.None));
                 }
                 else if (analysisType == "features")
@@ -1689,6 +1690,25 @@ namespace SolidworksExecution.Services
                 if (k > 0) root["k"] = k;
                 if (axis != null) root["axis"] = new JArray { R6(axis[0]), R6(axis[1]), R6(axis[2]) };
             }
+            else if (axis != null)
+            {
+                // Standalone axis filter (previously silently ignored when near == null!)
+                double aLen = Math.Sqrt(axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]);
+                if (aLen > 1e-9)
+                {
+                    double ax = axis[0] / aLen, ay = axis[1] / aLen, az = axis[2] / aLen;
+                    var axFiltered = new JArray();
+                    foreach (JObject ej in edgesArr)
+                    {
+                        var dir = EdgeChordDir(ej);
+                        if (dir == null) continue;
+                        double dot = Math.Abs(dir[0] * ax + dir[1] * ay + dir[2] * az);
+                        if (dot >= 0.985) axFiltered.Add(ej);
+                    }
+                    finalArr = axFiltered;
+                    root["axis"] = new JArray { R6(axis[0]), R6(axis[1]), R6(axis[2]) };
+                }
+            }
 
             if (limit > 0 && finalArr.Count > limit)
             {
@@ -1710,11 +1730,20 @@ namespace SolidworksExecution.Services
         // so a caller picks a face to sketch on by index instead of a fragile coordinate pick. Per planar
         // face we report normal + area + a representative on-plane point; non-planar faces still get an
         // index (so the numbering stays aligned) but no normal.
-        private JObject ReadFaces(IPartDoc partDoc, double[] near = null, int k = 0, double[] axis = null)
+        private JObject ReadFaces(IPartDoc partDoc, double[] near = null, int k = 0, double[] axis = null, bool planarOnly = false)
         {
             var root = new JObject();
             var facesArr = new JArray();
             int idx = 0;
+            bool preFilterPlane = planarOnly || axis != null;
+            double ax = 0, ay = 0, az = 0;
+            bool hasUnitAxis = false;
+            if (axis != null)
+            {
+                double aLen = Math.Sqrt(axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]);
+                if (aLen > 1e-9) { ax = axis[0] / aLen; ay = axis[1] / aLen; az = axis[2] / aLen; hasUnitAxis = true; }
+            }
+
             object[] bodies = partDoc.GetBodies2((int)swBodyType_e.swSolidBody, true) as object[];
             if (bodies != null)
             {
@@ -1728,17 +1757,34 @@ namespace SolidworksExecution.Services
                     {
                         var face = f as IFace2;
                         if (face == null) continue;
-                        facesArr.Add(BuildFaceJson(face, idx++));
+                        int curIdx = idx++;
+                        // Fast early-out BEFORE expensive GetArea / GetUVBounds / Evaluate COM calls!
+                        // On engraved/text-cut parts with 700+ spline faces, this accelerates planar/axis
+                        // queries (like resolve_face_on_plane) by 50-100x while keeping face indices 100% stable!
+                        if (preFilterPlane)
+                        {
+                            try
+                            {
+                                var surf = face.IGetSurface();
+                                if (surf == null || !surf.IsPlane()) continue;
+                                if (hasUnitAxis)
+                                {
+                                    var n = face.Normal as double[];
+                                    if (n == null || n.Length < 3) continue;
+                                    if (Math.Abs(n[0] * ax + n[1] * ay + n[2] * az) < 0.985) continue;
+                                }
+                            }
+                            catch { continue; }
+                        }
+                        facesArr.Add(BuildFaceJson(face, curIdx));
                     }
                 }
             }
-            ExecLog.Write($"ReadFaces: faces={facesArr.Count} near={(near != null)} k={k}");
-            int totalCount = facesArr.Count;
+            ExecLog.Write($"ReadFaces: matched={facesArr.Count}/{idx} near={(near != null)} k={k} planarOnly={planarOnly}");
+            int totalCount = idx;
 
             if (near != null)
             {
-                // The face's representative point is `point`; the axis filter compares the (planar-face)
-                // NORMAL — a non-planar face has no single normal, so it's dropped when an axis is given.
                 var filtered = NarrowByNear(facesArr, near, k, axis, "point",
                     (fj) => (fj["normal"] as JArray) != null
                         ? new[] { fj["normal"][0].Value<double>(), fj["normal"][1].Value<double>(), fj["normal"][2].Value<double>() }
@@ -1751,7 +1797,9 @@ namespace SolidworksExecution.Services
                 root["faces"] = filtered;
                 return root;
             }
-            root["face_count"] = totalCount;
+            root["face_count"] = facesArr.Count;
+            if (facesArr.Count != totalCount) root["total_face_count"] = totalCount;
+            if (axis != null) root["axis"] = new JArray { R6(axis[0]), R6(axis[1]), R6(axis[2]) };
             root["faces"] = facesArr;
             return root;
         }

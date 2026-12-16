@@ -106,6 +106,7 @@
     <Compile Include="Services\SolidWorksService.Metrology.cs" />
     <Compile Include="Services\SolidWorksService.Parametrics.cs" />
     <Compile Include="Services\SolidWorksService.Surfacing.cs" />
+    <Compile Include="Services\SolidWorksService.Productivity.cs" />
     <Compile Include="Startup.cs" />
   </ItemGroup>
   <ItemGroup>

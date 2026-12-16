@@ -176,7 +176,8 @@
         "face_index": "integer (optional, default -1 — when >= 0, select ALL edges of that face's outer loop, e.g. for perimeter chamfers)",
         "feature_name": "string (optional — when non-empty, select edges created by that feature, optionally filtered by edge_type and on_face_index)",
         "edge_type": "string (optional, default '' — filter for feature_name selection: '' | 'circle' | 'line')",
-        "on_face_index": "integer (optional, default -1 — restrict feature_name edges to those shared with this face index)"
+        "on_face_index": "integer (optional, default -1 — restrict feature_name edges to those shared with this face index)",
+        "skip_failed": "boolean (optional, default false — when true and batch fillet/chamfer fails, retry per-edge and report applied vs skipped edges)"
       }
     },
     "output": "→ see execution-response.json"
@@ -386,7 +387,8 @@
         "limit": "integer (optional, edges mode max returned edges)",
         "min_length": "number (edges mode: minimum edge length in meters)",
         "max_length": "number (edges mode: maximum edge length in meters)",
-        "convexity": "string (edges mode: convex|concave|smooth dihedral filter)"
+        "convexity": "string (edges mode: convex|concave|smooth dihedral filter)",
+        "planar_only": "boolean (optional, faces mode: fast pre-filter keeping only planar faces before area/UV evaluation for 50-100x speedup on complex parts)"
       }
     },
     "output": "→ see execution-response.json — results encoded in CadState.Features list. mass_properties/geometry: flat 'key=value' strings. edges: a single JSON string {edge_count, edges:[{i,start,end,mid}]} (closed/circular edges also carry length). faces: a single JSON string {face_count, faces:[{i, planar, area, normal?, point?}]} (normal/point only for planar faces). features: a single consolidated JSON string {feature_count, features[], equations[]} — sketches carry a summary (counts [+circle]); NO raw segments. sketch: a single JSON string {name, sketch:{counts, segments[]}, plane} for the one named sketch. feature_map: a single JSON string {feature_count, map:[{feature, type, suppressed?, delta:{faces,edges,vertices}, consumed_edges:[{mid,len}], created_faces:[{point, normal?, planar, area}]}]} — coords in meters rounded to 6 decimals; delta/consumed/created present only for unsuppressed solid-affecting features (sketches/ref geometry are listed name+type only)."
@@ -686,7 +688,9 @@
         "min_value": "number (optional min bound in meters for Limit Distance mate)",
         "max_value": "number (optional max bound in meters for Limit Distance mate)",
         "lock_rotation": "boolean (optional, default false - lock axial rotation on concentric mates)",
-        "plane": "string (optional symmetry plane name for symmetric mate, default Right Plane)"
+        "plane": "string (optional symmetry plane name for symmetric mate, default Right Plane)",
+        "gear_ratio_num": "number (optional gear/screw ratio numerator, default 1.0)",
+        "gear_ratio_den": "number (optional gear/screw ratio denominator, default 1.0)"
       }
     },
     "output": "-> see execution-response.json - Features = ['mate=<name>', 'type=...', 'error_status=...', 'a_transform=[...]', 'b_transform=[...]']"
@@ -1124,6 +1128,133 @@
         "flip_horizontal": "boolean (optional, default false)",
         "width_factor": "number (optional width scale, default 1.0)",
         "spacing": "number (optional char spacing, default 1.0)"
+      }
+    },
+    "output": "-> see execution-response.json"
+  },
+  "set_performance_mode": {
+    "description": "Toggle SolidWorks batch performance mode (freeze graphics viewport and FeatureManager tree) for 3-5x faster multi-feature builds.",
+    "input": {
+      "operation_id": "string (required)",
+      "state_version": "integer (required)",
+      "params": {
+        "enabled": "boolean (optional, default true)",
+        "freeze_graphics": "boolean (optional, default true)",
+        "freeze_tree": "boolean (optional, default true)",
+        "command_in_progress": "boolean (optional, default false)",
+        "redraw": "boolean (optional, default true)",
+        "rebuild": "boolean (optional, default false)"
+      }
+    },
+    "output": "-> see execution-response.json"
+  },
+  "manage_document_units": {
+    "description": "Inspect or configure the active document unit system (MMGS, IPS, MKS, CGS) and linear decimal places.",
+    "input": {
+      "operation_id": "string (required)",
+      "state_version": "integer (required)",
+      "params": {
+        "action": "string (optional: 'get' | 'set', default 'get')",
+        "unit_system": "string (optional: '' | 'mmgs' | 'ips' | 'mks' | 'cgs')",
+        "decimal_places": "integer (optional 0..8 linear decimal precision)"
+      }
+    },
+    "output": "-> see execution-response.json"
+  },
+  "custom_properties": {
+    "description": "Read, write, batch-update, or delete SolidWorks Custom Properties (file-level or per-configuration).",
+    "input": {
+      "operation_id": "string (required)",
+      "state_version": "integer (required)",
+      "params": {
+        "action": "string (optional: 'list' | 'get' | 'set' | 'batch_set' | 'delete', default 'list')",
+        "config": "string (optional configuration name; empty = file-level properties)",
+        "name": "string (optional property name for get/set/delete)",
+        "value": "string (optional property value for set)",
+        "prop_type": "string (optional: 'text' | 'number' | 'int' | 'date' | 'yesno', default 'text')",
+        "properties_json": "string (optional JSON object of key/value pairs for batch_set)"
+      }
+    },
+    "output": "-> see execution-response.json"
+  },
+  "get_bom": {
+    "description": "Extract a structured Bill of Materials (BOM) from the active ASSEMBLY document with quantities, masses, materials, and custom properties (read-only).",
+    "input": {
+      "operation_id": "string (required)",
+      "state_version": "integer (required)",
+      "params": {
+        "include_suppressed": "boolean (optional, default false)",
+        "include_custom_properties": "boolean (optional, default true)"
+      }
+    },
+    "output": "-> see execution-response.json"
+  },
+  "transform_body": {
+    "description": "Move, rotate, copy, or scale solid body(ies) in the active PART document (InsertMoveCopyBody2 / InsertScale).",
+    "input": {
+      "operation_id": "string (required)",
+      "state_version": "integer (required)",
+      "params": {
+        "operation": "string (optional: 'move_copy' | 'move' | 'rotate' | 'copy' | 'scale', default 'move_copy')",
+        "body_indices": "string (optional JSON array of body indices, default '[0]')",
+        "dx": "number (optional translation X in meters)",
+        "dy": "number (optional translation Y in meters)",
+        "dz": "number (optional translation Z in meters)",
+        "rx_deg": "number (optional rotation X in degrees)",
+        "ry_deg": "number (optional rotation Y in degrees)",
+        "rz_deg": "number (optional rotation Z in degrees)",
+        "origin_x": "number (optional rotation origin X in meters)",
+        "origin_y": "number (optional rotation origin Y in meters)",
+        "origin_z": "number (optional rotation origin Z in meters)",
+        "copy": "boolean (optional, default false)",
+        "copy_count": "integer (optional number of copies, default 1)",
+        "scale_x": "number (optional X scale factor, default 1.0)",
+        "scale_y": "number (optional Y scale factor, default 1.0)",
+        "scale_z": "number (optional Z scale factor, default 1.0)",
+        "about": "string (optional: 'centroid' | 'origin', default 'centroid')"
+      }
+    },
+    "output": "-> see execution-response.json"
+  },
+  "wrap_feature": {
+    "description": "Wrap a 2D sketch or sketch text onto a cylindrical, conical, or curved face (InsertWrapFeature2).",
+    "input": {
+      "operation_id": "string (required)",
+      "state_version": "integer (required)",
+      "params": {
+        "face_index": "integer (required target curved face index from analyze_model(faces))",
+        "wrap_type": "string (optional: 'emboss' | 'deboss' | 'scribe', default 'deboss')",
+        "thickness": "number (optional > 0 wrap depth in meters, default 0.0005)",
+        "reverse": "boolean (optional, default false)",
+        "sketch_name": "string (optional 2D sketch name; uses active sketch if empty)"
+      }
+    },
+    "output": "-> see execution-response.json"
+  },
+  "curve_through_xyz": {
+    "description": "Create a smooth 3D reference spline curve through exact 3D XYZ coordinates (meters).",
+    "input": {
+      "operation_id": "string (required)",
+      "state_version": "integer (required)",
+      "params": {
+        "points": "string (required JSON array of >= 2 3D points, flat '[x1,y1,z1,...]' or nested '[[x1,y1,z1],...]')"
+      }
+    },
+    "output": "-> see execution-response.json"
+  },
+  "assembly_component_control": {
+    "description": "Control component state and kinematics in the active ASSEMBLY document (fix/float, suppress/unsuppress, hide/show, delete, set_config, move_transform).",
+    "input": {
+      "operation_id": "string (required)",
+      "state_version": "integer (required)",
+      "params": {
+        "component": "string (required component Name2, e.g. '04_Jaw_Carrier-1')",
+        "action": "string (required: 'fix' | 'float' | 'suppress' | 'unsuppress' | 'hide' | 'show' | 'delete' | 'set_config' | 'move_transform')",
+        "config": "string (optional configuration name for set_config)",
+        "transform_json": "string (optional 13-element transform JSON array for move_transform)",
+        "dx": "number (optional relative X shift in meters for move_transform)",
+        "dy": "number (optional relative Y shift in meters for move_transform)",
+        "dz": "number (optional relative Z shift in meters for move_transform)"
       }
     },
     "output": "-> see execution-response.json"

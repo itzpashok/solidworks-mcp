@@ -14,6 +14,10 @@ namespace SolidworksExecution.Services
     public partial class SolidWorksService
     {
         private readonly IOperationGuard _guard;
+        // Cached STA-thread COM connection so we don't pay Marshal.GetActiveObject + EnsureVisible
+        // on every single HTTP request (200+ times per part). Automatically validated & refreshed on disconnect.
+        private static ISldWorks _sharedSw;
+        private static bool _performanceModeActive;
         private ISldWorks _solidWorks;
 
         public bool IsConnected { get; private set; }
@@ -23,19 +27,76 @@ namespace SolidworksExecution.Services
             _guard = guard;
         }
 
+        private static bool IsSwAlive(ISldWorks sw)
+        {
+            if (sw == null) return false;
+            try
+            {
+                // Cheap liveness probe; throws 0x800706BA if SolidWorks exited/crashed.
+                var _ = sw.RevisionNumber();
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static void InvalidateCachedConnection()
+        {
+            _sharedSw = null;
+            _performanceModeActive = false;
+        }
+
+        // Restores SolidWorks UI flags if performance mode was left active before visual/save/close calls.
+        private void EnsureInteractiveUi(IModelDoc2 modelDoc = null)
+        {
+            if (!_performanceModeActive) return;
+            try
+            {
+                var doc = modelDoc ?? (_solidWorks?.IActiveDoc2 as IModelDoc2);
+                if (doc != null)
+                {
+                    try { doc.FeatureManager.EnableFeatureTree = true; } catch { }
+                    try
+                    {
+                        var mv = doc.ActiveView as IModelView;
+                        if (mv != null) mv.EnableGraphicsUpdate = true;
+                    }
+                    catch { }
+                    try { doc.GraphicsRedraw2(); } catch { }
+                }
+                if (_solidWorks != null)
+                {
+                    try { _solidWorks.CommandInProgress = false; } catch { }
+                }
+            }
+            catch { }
+            finally { _performanceModeActive = false; }
+        }
+
         // SolidWorks COM must be called from an STA thread.
-        // Ensure the calling thread is STA (e.g. [STAThread] on Main, or a dedicated STA thread).
         public bool Connect()
         {
+            if (IsSwAlive(_sharedSw))
+            {
+                _solidWorks = _sharedSw;
+                IsConnected = true;
+                return true;
+            }
+            _sharedSw = null;
             try
             {
                 _solidWorks = (ISldWorks)Marshal.GetActiveObject("SldWorks.Application");
+                _sharedSw = _solidWorks;
                 IsConnected = true;
-                EnsureVisible(); // the user must ALWAYS see what the automation does
+                EnsureVisible(); // only once per fresh attach, not on every request
                 return true;
             }
             catch (COMException)
             {
+                _solidWorks = null;
+                _sharedSw = null;
                 IsConnected = false;
                 return false;
             }
@@ -60,7 +121,8 @@ namespace SolidworksExecution.Services
 
         private bool EnsureConnected()
         {
-            if (_solidWorks != null) return true;
+            if (IsSwAlive(_solidWorks)) return true;
+            _solidWorks = null;
             return Connect();
         }
 
@@ -160,9 +222,36 @@ namespace SolidworksExecution.Services
                 var running = SolidWorksProcesses();
                 if (running.Count > 0)
                 {
-                    // One (or more) IS running but the ROT attach failed. Retry the attach — the common
-                    // benign case is an instance mid-startup — and NEVER launch another.
-                    attached = RetryAttach(TimeSpan.FromSeconds(30));
+                    // Check if ALL running SLDWORKS processes are dead windowless zombies
+                    // (MainWindowHandle == 0 & empty MainWindowTitle). Wait briefly (3s) first in case
+                    // a legitimate startup is still initializing its splash/window; if still unattachable
+                    // AND strictly windowless, clean up the zombie(s) so we can launch a clean instance!
+                    attached = RetryAttach(TimeSpan.FromSeconds(3));
+                    if (!attached)
+                    {
+                        var procs = Process.GetProcessesByName("SLDWORKS");
+                        bool allWindowless = procs.Length > 0 && procs.All(pr =>
+                        {
+                            try { return pr.MainWindowHandle == IntPtr.Zero && string.IsNullOrEmpty(pr.MainWindowTitle); }
+                            catch { return false; }
+                        });
+                        if (allWindowless)
+                        {
+                            ExecLog.Write($"EnsureReady: cleaning {procs.Length} windowless zombie SLDWORKS process(es): {string.Join(",", procs.Select(x => x.Id))}");
+                            foreach (var zp in procs)
+                            {
+                                try { zp.Kill(); zp.WaitForExit(3000); } catch { }
+                            }
+                            System.Threading.Thread.Sleep(800);
+                            InvalidateCachedConnection();
+                            running = SolidWorksProcesses();
+                        }
+                    }
+                }
+                if (!attached && running.Count > 0)
+                {
+                    // One (or more) real GUI instances IS running but ROT attach failed. Wait up to 27s.
+                    attached = RetryAttach(TimeSpan.FromSeconds(27));
                     IsConnected = attached;
                     if (!attached)
                     {
@@ -180,7 +269,7 @@ namespace SolidworksExecution.Services
                         return result;
                     }
                 }
-                else
+                else if (!attached)
                 {
                     // Genuinely nothing running — start it out-of-process via COM and make it visible.
                     try
@@ -567,6 +656,7 @@ namespace SolidworksExecution.Services
 
                 if (closeAll)
                 {
+                    EnsureInteractiveUi(_solidWorks.IActiveDoc2 as IModelDoc2);
                     // Close EVERYTHING, including invisibly-loaded component docs that a
                     // per-active-doc close loop can never reach (they are never active).
                     // Live lesson: a lingering doc with the same TITLE blocks opening another
@@ -580,6 +670,8 @@ namespace SolidworksExecution.Services
                     if (modelDoc == null)
                         return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
                             "NO_ACTIVE_DOCUMENT", "No active document found in SolidWorks.");
+
+                    EnsureInteractiveUi(modelDoc);
 
                     // IModelDoc2.Close() is not implemented in the interop (throws NotImplementedException);
                     // close via ISldWorks.CloseDoc(title). CloseDoc discards unsaved changes silently, so
@@ -648,6 +740,8 @@ namespace SolidworksExecution.Services
                 if (modelDoc == null)
                     return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
                         "NO_ACTIVE_DOCUMENT", "No active document found in SolidWorks.");
+
+                EnsureInteractiveUi(modelDoc);
 
                 int saveErrors = 0, saveWarnings = 0;
                 bool success;

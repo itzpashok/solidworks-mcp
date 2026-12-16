@@ -2,15 +2,16 @@
 
 Модернизированный MCP-сервер (Model Context Protocol) для автоматизации 3D-моделирования, анализа, чертежей и сборок в **SolidWorks 2025 / 2026** (полная поддержка русской и английской локализаций).
 
-> Форк [eyfel/mcp-server-solidworks](https://github.com/eyfel/mcp-server-solidworks) (SolidPilot) с расширением с **47 до 71 MCP-инструмента**, **29 типами узлов Feature Graph IR**, реалистичными покрытиями (`set_appearance`), 3D-гравировкой текста (`add_sketch_text`), кинематическими сопряжениями сборок (`symmetric`, `limit distance`, `lock_rotation`), точной метрологией и сверкой с чертежом (`measure_geometry`, `inspect_dimensions_summary`, `capture_orthographic_sheet`), глобальными уравнениями и конфигурациями, проверкой пересечений и массы сборок, прямым редактированием граней, 3D-поверхностями/спиралями, Hole Wizard и ГОСТ-материалами.
+> Форк [eyfel/mcp-server-solidworks](https://github.com/eyfel/mcp-server-solidworks) (SolidPilot) с расширением с **47 до 79 MCP-инструментов**, **29 типами узлов Feature Graph IR**, бронебойным COM-слоем (Win32 `IOleMessageFilter`, кэширование STA, авторетрай занятости, очистка зомби-процессов), пакетным ускорением (`set_performance_mode`, `DisplayWhenAdded=false`, `planar_only`), спецификациями BOM (`get_bom`), свойствами ЕСКД/ГОСТ (`custom_properties`), переносом на цилиндры (`wrap_feature`), трансформациями тел (`transform_body`), 3D-кривыми XYZ (`curve_through_xyz`), управлением компонентами сборок (`assembly_component_control`), реалистичными покрытиями (`set_appearance`), 3D-гравировкой текста (`add_sketch_text`), кинематическими сопряжениями сборок (`symmetric`, `limit distance`, `lock_rotation`, `gear`, `width`, `screw`), точной метрологией и сверкой с чертежом (`measure_geometry`, `inspect_dimensions_summary`, `capture_orthographic_sheet`), глобальными уравнениями и конфигурациями, проверкой пересечений и массы сборок, прямым редактированием граней, 3D-поверхностями/спиралями, Hole Wizard и ГОСТ-материалами.
 > Подробный список всех отличий и исправлений: [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
 ## Ключевые возможности
 
-- **Feature Graph IR (`submit_feature_graph`)** — декларативное описание всей детали в одном JSON (или через `graph_path` к файлу на диске) с детерминированной компиляцией, геометрическими якорями, серверными фильтрами рёбер (`edge_filter` с `convexity`/`min_length`/`axis`), мировыми векторами направления (`direction_vec`), эскизным текстом (`texts`), покрытиями (`appearance`) и автооткатом при ошибке (`rollback_on_error=True`).
-- **71 MCP-инструмент + 13 MCP-ресурсов**:
+- **Feature Graph IR (`submit_feature_graph`)** — декларативное описание всей детали в одном JSON (или через `graph_path` к файлу на диске) с детерминированной компиляцией, автоматическим `set_performance_mode` для больших графов, геометрическими якорями, серверными фильтрами рёбер (`edge_filter` с `convexity`/`min_length`/`axis`), точными мировыми векторами направления (`direction_vec`), эскизным текстом (`texts`), покрытиями (`appearance`) и автооткатом при ошибке (`rollback_on_error=True`).
+- **79 MCP-инструментов + 13 MCP-ресурсов**:
+  - **Стабильность, скорость и инженерная автоматизация (v1.3.0):** Win32 `IOleMessageFilter` + 4× COM-ретрай + кэшированный STA (**3–4 мс**) + автоочистка зомби-`SLDWORKS`; `set_performance_mode` (заморозка графики и дерева, ускорение 3–5×), `manage_document_units` (MMGS/IPS/MKS/CGS и точность), `custom_properties` (штампы ГОСТ/ЕСКД/ISO и `"SW-Mass"`), `get_bom` (спецификация `.SLDASM` с массами и материалами), `transform_body` (`move`/`rotate`/`copy`/`scale`), `wrap_feature` (гравировка/выдавливание эскиза и текста на цилиндры), `curve_through_xyz` (3D-сплайн по XYZ), `assembly_component_control` (`fix`/`float`/`suppress`/`hide`/`show`/`set_config`/`move_transform`), диагностика сопряжений и DOF сборок в `check_model_health`, проверка массы в `inspect_dimensions_summary`, `add_edge_feature(skip_failed=True)`, `analyze_model(faces, planar_only=True)` и сопряжения `gear`/`width`/`screw`.
   - **Покрытия, 3D-гравировка и кинематика сборок (v1.2.0):** `set_appearance` (10 пресетов покрытий: `black_oxide`, `dark_steel`, `gunmetal`, `machined_steel`, `white_engraving` и др. на деталь/тело/грани/фичи), `add_sketch_text` (3D-гравировка и маркировка), `add_mate` с **`symmetric`**, **граничным расстоянием (`min_value`/`max_value`)** и **`lock_rotation`**, `analyze_assembly("mass")`, `extrude_feature(direction_vec)` и мировая turntable-камера (`iso_left`, `iso_back`, `bottom_iso`, `zoom_padding`).
   - **Метрология и сверка с чертежом (v1.1.0):** `measure_geometry` (рулетка `IMeasure` между гранями/рёбрами/плоскостями + замер толщины стенок лучом `wall_thickness`), `inspect_dimensions_summary` («паспорт детали»: точный аналитический `bbox`, все цилиндры `boss`/`hole`, уровни плоскостей X/Y/Z, скругления, конусы и автоматическая таблица проверок `expected_checks` PASS/FAIL), `capture_orthographic_sheet` (единая 2×2 карточка: Спереди + Сверху + Разрез + Изометрия + габариты).
   - **Параметризация и проверки сборок (v1.1.0):** `manage_equations` (глобальные переменные и уравнения с автолокализацией единиц `mm`), `manage_configurations` (исполнения деталей и сборок), `check_interference` (поиск пересечений и точного объёма коллизий в `.SLDASM`).
@@ -27,7 +28,7 @@
 ```mermaid
 flowchart TD
     AI["AI-клиент (Antigravity · Claude Desktop · Cursor)"]
-    ADAPT["adapters/claude/server.py<br/>Python MCP SDK (71 tools · 13 resources)"]
+    ADAPT["adapters/claude/server.py<br/>Python MCP SDK (79 tools · 13 resources)"]
     COMP["compiler/solidworks/pycompiler<br/>Детерминированный IR-компилятор + резолвер"]
     EXE["execution/solidworks/SolidworksExecution.exe<br/>C# .NET 4.8 · HTTP REST :5000 · STA-поток"]
     SW["SolidWorks 2025 / 2026 (COM API)"]
@@ -44,7 +45,7 @@ flowchart TD
 | Контракты и IR-схема | `cad-planner/` | JSON / Python | Схема Feature Graph IR (`feature-graph.schema.json`), рецепты (`recipe-usage.md`), чтение DXF/DWG |
 | IR-компилятор | `compiler/solidworks/pycompiler/` | Python | Валидация IR, трансляция узлов в команды, резолвер граней/рёбер/осей |
 | Исполнительный сервер | `execution/solidworks/` | C# (.NET 4.8) | Единственный слой, работающий с SolidWorks COM API (строго в одном STA-потоке) |
-| MCP-адаптер | `adapters/claude/` | Python | MCP-сервер (71 инструмент, 13 ресурсов), автозапуск `SolidworksExecution.exe` |
+| MCP-адаптер | `adapters/claude/` | Python | MCP-сервер (79 инструментов, 13 ресурсов), автозапуск `SolidworksExecution.exe` |
 
 ---
 
@@ -148,42 +149,54 @@ Invoke-RestMethod http://localhost:5000/health
 
 ---
 
-## Список MCP-инструментов (60)
+## Список MCP-инструментов (79)
 
 > Все линейные размеры в API и Feature Graph IR — в **метрах** (`0.01 = 10 мм`). Углы в низкоуровневых инструментах — в **градусах**, в IR (`revolve`, `chamfer`, `draft`, `sketched_bend`, `mate`) — в **радианах**.
 
-### Жизненный цикл и документы (6)
+### Жизненный цикл, ускорение и метаданные (9)
 - `ensure_ready`, `open_new_part`, `open_document`, `activate_document`, `save_document`, `close_document`
+- **`set_performance_mode`** *(v1.3.0)* — пакетная заморозка графики и дерева FeatureManager (ускорение 3–5×)
+- **`manage_document_units`** *(v1.3.0)* — система единиц (MMGS/IPS/MKS/CGS) и точность отображения
+- **`custom_properties`** *(v1.3.0)* — свойства файла и конфигураций (ЕСКД/ГОСТ/ISO, `"SW-Mass"`)
 
-### 2D / 3D эскизы (8)
+### 2D / 3D эскизы и кривые (10)
 - `create_sketch`, `edit_sketch`, `add_sketch_entity`, `add_sketch_entities`, `add_sketch_constraint`, `add_dimension`
-- **`replace_sketch_geometry`** *(new)* — мгновенная замена сегментов в существующем эскизе + `ForceRebuild3`
-- **`create_3d_sketch`** *(new)* — 3D-линии, 3D-сплайны и 3D-дуги по 3 точкам
+- **`add_sketch_text`** *(v1.2.0)* — 2D-текст для 3D-гравировки и маркировки
+- **`replace_sketch_geometry`** — мгновенная замена сегментов в существующем эскизе + `ForceRebuild3` (`preserve_centerlines=True`)
+- **`create_3d_sketch`** — 3D-линии, 3D-сплайны и 3D-дуги по 3 точкам
+- **`curve_through_xyz`** *(v1.3.0)* — точный 3D-сплайн через массив XYZ-координат
 
-### Твёрдотельное, поверхностное и листовое моделирование (13)
-- `extrude_feature` (`boss`, `cut`, `revolve`, `revolve_cut`, `sweep`, `sweep_cut`, `loft`, `loft_cut`, **`surface_loft`**; поддерживает `guide_curves`, `thin_thickness`/`thin_type`, `merge`, `start_tangency`/`end_tangency`, `closed`)
-- `add_edge_feature` (`fillet` / `chamfer` с выбором по `edge_indices`, `face_index`, `feature_name` + `edge_type`)
-- `create_rib`, `add_reference_geometry`, `sheet_metal_feature`
-- `create_pattern` (`linear` 1D/2D, `circular` по оси или цилиндрической грани, `mirror`; поддержка **`pattern_bodies=True`**)
-- **`shell_feature`** *(new)*, **`draft_feature`** *(new)*, **`thicken_surface`** *(new)*, **`helix_curve`** *(new)*, **`combine_bodies`** *(new)*
-- **`hole_wizard`** *(new)*, **`add_cosmetic_thread`** *(new)*, **`thread_feature`** *(new)*
+### Твёрдотельное, поверхностное и прямое моделирование (19)
+- `extrude_feature` (`boss`, `cut`, `revolve`, `revolve_cut`, `sweep`, `sweep_cut`, `loft`, `loft_cut`, `surface_loft`; `direction_vec`, `guide_curves`, `thin_thickness`, `merge`)
+- `add_edge_feature` (`fillet` / `chamfer`; `edge_indices`, `face_index`, `feature_name`, `skip_failed=True`)
+- `create_rib`, `add_reference_geometry`, `sheet_metal_feature`, `create_pattern` (`linear` 1D/2D, `circular`, `mirror`, `pattern_bodies=True`)
+- `shell_feature`, `draft_feature`, `thicken_surface`, `helix_curve`, `combine_bodies`
+- `hole_wizard`, `add_cosmetic_thread`, `thread_feature`
+- `boundary_feature`, `surface_edit` (`knit`/`offset`/`fill`), `direct_edit_face` (`offset`/`translate`/`rotate`/`delete_*`)
+- **`transform_body`** *(v1.3.0)* — перемещение, поворот, копирование и масштабирование твёрдых тел
+- **`wrap_feature`** *(v1.3.0)* — перенос эскиза/текста (`emboss`/`deboss`/`scribe`) на цилиндры и криволинейные грани
 
-### Редактирование и материалы (4)
-- `modify_dimension`, `edit_feature`, `set_part_material` *(с алиасами ГОСТ)*, **`search_materials`** *(new)*
+### Параметризация, материалы и покрытия (7)
+- `modify_dimension`, `edit_feature`, `manage_equations`, `manage_configurations`
+- `set_part_material` *(с алиасами ГОСТ)*, `search_materials`, **`set_appearance`** *(v1.2.0, 10 пресетов)*
 
-### Анализ, диагностика и визуализация (5)
-- `analyze_model` (`mass_properties` с плотным `bbox`, `geometry`, `bodies`, `edges` с фильтрами `edge_type`/`radius`/`x/y/z`/`limit`, `faces`, `features`, `sketch`, `feature_map`)
-- **`check_model_health`** *(new)* — проверка ошибок дерева и `IBody2.Check3`
-- **`screenshot`** *(new)* — рендер + живой разрез `section_plane` + `hide_origins` + `yaw_deg`/`pitch_deg`
+### Метрология, диагностика и визуализация (8)
+- `analyze_model` (`mass_properties`, `geometry`, `bodies`, `edges` с `axis`/`convexity`/`min_length`, `faces` с `planar_only`/`axis`, `features`, `sketch`, `feature_map`)
+- `measure_geometry` (`entities` + лучевой замер `wall_thickness`)
+- `inspect_dimensions_summary` (паспорт детали + `mass_kg` + `expected_checks`)
+- `check_model_health` (ошибки дерева + `IBody2.Check3` + диагностика сопряжений и DOF сборок)
+- `screenshot` (turntable-камера, живой разрез `section_plane`, `zoom_padding`), `capture_orthographic_sheet` (2×2 карточка)
 - `get_selection`, `verify_state`
 
-### Feature Graph IR и сверка (5)
-- `submit_feature_graph` *(поддерживает `graph`, `graph_path`, `rollback_on_error`)*, `rebuild_from_ir`, `save_analysis`, `compare_parts`, `compare_assemblies`, `get_recipe`
+### Feature Graph IR и сверка (6)
+- `submit_feature_graph` (`graph`, `graph_path`, `rollback_on_error`, авто-`set_performance_mode`), `rebuild_from_ir`, `save_analysis`, `compare_parts`, `compare_assemblies`, `get_recipe`
 
-### Сборки (6)
-- `open_new_assembly`, `insert_component`, `add_mate`, `analyze_assembly`, `save_body_as_part`
+### Сборки (8)
+- `open_new_assembly`, `insert_component`, `add_mate` (`coincident`, `concentric`, `distance`/limit, `angle`, `symmetric`, `gear`, `width`, `screw`, `lock_rotation`), `analyze_assembly`, `save_body_as_part`, `check_interference`
+- **`get_bom`** *(v1.3.0)* — структурированная спецификация (BOM) с массами, материалами и свойствами
+- **`assembly_component_control`** *(v1.3.0)* — `fix`/`float`/`suppress`/`hide`/`show`/`delete`/`set_config`/`move_transform`
 
-### Чертежи и экспорт (11)
+### Чертежи и экспорт (12)
 - `create_drawing`, `add_drawing_view`, `add_flat_pattern_view`, `add_drawing_dimension`, `auto_dimension_drawing`, `auto_center_marks`, `add_hole_callout`, `add_section_view`, `analyze_drawing`, `analyze_slddrw_test`, `export_document`, `batch_export`
 
 ---
@@ -251,7 +264,7 @@ $env:PYTHONPATH = ".\adapters\claude;.\compiler\solidworks"
 ```
 
 Ожидаемый результат:
-- `test_schema_contract.py` — `OK - 69 tools in sync; 13 resources + 1 template in sync`
+- `test_schema_contract.py` — `OK - 79 tools in sync; 13 resources + 1 template in sync`
 - `test_ir_schema_contract.py` — `OK - 24 vocabulary sets / 131 tokens in sync`
 - `test_compiler.py` — `59/59 passed`
 

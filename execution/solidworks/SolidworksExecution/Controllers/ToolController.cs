@@ -99,6 +99,25 @@ namespace SolidworksExecution.Controllers
             return Request.CreateResponse(HttpStatusCode.OK, info);
         }
 
+        private static bool IsTransientComBusy(Exception ex)
+        {
+            var cur = ex;
+            while (cur != null)
+            {
+                if (cur is System.Runtime.InteropServices.COMException ce)
+                {
+                    int hr = ce.ErrorCode;
+                    if (hr == unchecked((int)0x80010001) || // RPC_E_CALL_REJECTED
+                        hr == unchecked((int)0x80010005) || // RPC_E_CANTCALLOUT_INASYNCCALL
+                        hr == unchecked((int)0x8001010A) || // RPC_E_SERVERCALL_RETRYLATER
+                        (hr & 0xFFFF) == 0xC472)            // VBA_E_IGNORE
+                        return true;
+                }
+                cur = cur.InnerException;
+            }
+            return false;
+        }
+
         [HttpPost]
         [Route("execute")]
         public HttpResponseMessage Execute([FromBody] ToolRequest request)
@@ -109,13 +128,25 @@ namespace SolidworksExecution.Controllers
 
             ExecLog.Write($"-> {request.Tool} op={request.OperationId} sv={request.StateVersion}");
 
-            ExecutionResponse response;
+            ExecutionResponse response = null;
 
             try
             {
-                // All COM-touching work runs on the single dedicated STA thread (P0.1) — OWIN request
-                // threads are MTA, which made sheet-metal calls return null and add_edge_feature deadlock.
-                response = StaExecutor.Instance.Run(() => Dispatch(request));
+                // All COM-touching work runs on the single dedicated STA thread (P0.1) with automatic
+                // transient COM busy retry (RPC_E_CALL_REJECTED / SERVERCALL_RETRYLATER).
+                for (int attempt = 0; attempt < 4; attempt++)
+                {
+                    try
+                    {
+                        response = StaExecutor.Instance.Run(() => Dispatch(request));
+                        break;
+                    }
+                    catch (System.Exception ex) when (attempt < 3 && IsTransientComBusy(ex))
+                    {
+                        ExecLog.Write($"!! {request.Tool} transient COM busy (attempt {attempt + 1}), retrying in 250ms: {ex.Message}");
+                        System.Threading.Thread.Sleep(250 * (attempt + 1));
+                    }
+                }
             }
             catch (System.Exception ex)
             {
@@ -208,6 +239,14 @@ namespace SolidworksExecution.Controllers
                 case "direct_edit_face":       return _service.DirectEditFace(request);
                 case "set_appearance":         return _service.SetAppearance(request);
                 case "add_sketch_text":        return _service.AddSketchText(request);
+                case "set_performance_mode":   return _service.SetPerformanceMode(request);
+                case "manage_document_units":  return _service.ManageDocumentUnits(request);
+                case "custom_properties":      return _service.CustomProperties(request);
+                case "get_bom":                return _service.GetBom(request);
+                case "transform_body":         return _service.TransformBody(request);
+                case "wrap_feature":           return _service.WrapFeature(request);
+                case "curve_through_xyz":      return _service.CurveThroughXyz(request);
+                case "assembly_component_control": return _service.AssemblyComponentControl(request);
                 default:                       return null;
             }
         }

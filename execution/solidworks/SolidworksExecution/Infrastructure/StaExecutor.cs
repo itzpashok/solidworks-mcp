@@ -1,21 +1,83 @@
 using System;
 using System.Collections.Concurrent;
+using System.Runtime.InteropServices;
 using System.Threading;
 
 namespace SolidworksExecution.Infrastructure
 {
     /// <summary>
-    /// Runs delegates on a single, long-lived, dedicated STA thread. (P0.1)
-    ///
-    /// SolidWorks COM objects must be called from an STA apartment. OWIN / Web API request
-    /// threads are MTA, and while COM marshaling lets lightweight calls (e.g. FeatureExtrusion3)
-    /// limp across the apartment boundary, heavier or more apartment-sensitive calls fail off-STA:
-    /// InsertSheetMetalBaseFlange2 silently returned null and add_edge_feature (edge fillet)
-    /// deadlocked (ContextSwitchDeadlock). Routing ALL COM-touching work through one STA thread —
-    /// including the GetActiveObject attach — makes the RCW live on the STA, fixing both.
-    ///
-    /// A single worker thread also serializes COM access, which suits the single-writer,
-    /// process-global state model the OperationGuard already assumes.
+    /// Win32 COM IMessageFilter registered on our dedicated STA thread so transient
+    /// SERVERCALL_RETRYLATER / RPC_E_CALL_REJECTED responses from a busy SolidWorks
+    /// instance are transparently retried instead of aborting tool calls.
+    /// </summary>
+    internal sealed class SolidWorksMessageFilter : SolidWorksMessageFilter.IOleMessageFilter, IDisposable
+    {
+        [ComImport, Guid("00000016-0000-0000-C000-000000000046"),
+         InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        internal interface IOleMessageFilter
+        {
+            [PreserveSig]
+            int HandleInComingCall(int dwCallType, IntPtr hTaskCaller, int dwTickCount, IntPtr lpInterfaceInfo);
+
+            [PreserveSig]
+            int RetryRejectedCall(IntPtr hTaskCallee, int dwTickCount, int dwRejectType);
+
+            [PreserveSig]
+            int MessagePending(IntPtr hTaskCallee, int dwTickCount, int dwPendingType);
+        }
+
+        [DllImport("ole32.dll")]
+        private static extern int CoRegisterMessageFilter(IOleMessageFilter newFilter, out IOleMessageFilter oldFilter);
+
+        private IOleMessageFilter _oldFilter;
+        private bool _registered;
+
+        public static SolidWorksMessageFilter Register()
+        {
+            var f = new SolidWorksMessageFilter();
+            try
+            {
+                int hr = CoRegisterMessageFilter(f, out f._oldFilter);
+                f._registered = (hr == 0);
+            }
+            catch { f._registered = false; }
+            return f;
+        }
+
+        public void Dispose()
+        {
+            if (!_registered) return;
+            try
+            {
+                IOleMessageFilter dummy;
+                CoRegisterMessageFilter(_oldFilter, out dummy);
+            }
+            catch { }
+            _registered = false;
+        }
+
+        int IOleMessageFilter.HandleInComingCall(int dwCallType, IntPtr hTaskCaller, int dwTickCount, IntPtr lpInterfaceInfo)
+        {
+            return 0; // SERVERCALL_ISHANDLED
+        }
+
+        int IOleMessageFilter.RetryRejectedCall(IntPtr hTaskCallee, int dwTickCount, int dwRejectType)
+        {
+            // 2 == SERVERCALL_RETRYLATER: SolidWorks is busy rebuilding / rendering.
+            // Retry every 150 ms up to 45 seconds before giving up.
+            if (dwRejectType == 2 && dwTickCount < 45000)
+                return 150;
+            return -1;
+        }
+
+        int IOleMessageFilter.MessagePending(IntPtr hTaskCallee, int dwTickCount, int dwPendingType)
+        {
+            return 2; // PENDINGMSG_WAITDEFPROCESS
+        }
+    }
+
+    /// <summary>
+    /// Runs delegates on a single, long-lived, dedicated STA thread with Win32 IMessageFilter.
     /// </summary>
     public sealed class StaExecutor
     {
@@ -36,10 +98,11 @@ namespace SolidworksExecution.Infrastructure
 
         private void Worker()
         {
-            // Each job sets its own completion event and captures its own exception, so a throwing
-            // job never tears down the worker loop.
-            foreach (var work in _queue.GetConsumingEnumerable())
-                work();
+            using (SolidWorksMessageFilter.Register())
+            {
+                foreach (var work in _queue.GetConsumingEnumerable())
+                    work();
+            }
         }
 
         /// <summary>Marshal <paramref name="func"/> onto the STA thread and block until it returns.</summary>

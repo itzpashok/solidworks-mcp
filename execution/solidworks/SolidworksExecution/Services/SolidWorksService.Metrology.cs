@@ -671,6 +671,35 @@ namespace SolidworksExecution.Services
                 };
                 if (cones.Count > 0 && cones.Count <= 20) summary["cones"] = cones;
 
+                // Mass properties & material for complete part passport
+                double? massKg = null;
+                double? volumeCm3 = null;
+                double? areaCm2 = null;
+                JArray comMm = null;
+                string matName = "";
+                try
+                {
+                    var mp = modelDoc.Extension.CreateMassProperty() as IMassProperty;
+                    if (mp != null)
+                    {
+                        mp.UseSystemUnits = true;
+                        massKg = Math.Round(mp.Mass, 5);
+                        volumeCm3 = Math.Round(mp.Volume * 1e6, 3);
+                        areaCm2 = Math.Round(mp.SurfaceArea * 1e4, 2);
+                        var com = mp.CenterOfMass as double[];
+                        if (com != null && com.Length >= 3)
+                            comMm = new JArray { R3(com[0] * 1000.0), R3(com[1] * 1000.0), R3(com[2] * 1000.0) };
+                    }
+                    string dbOut;
+                    matName = partDoc.GetMaterialPropertyName2("", out dbOut) ?? "";
+                }
+                catch { }
+                summary["mass_kg"] = massKg.HasValue ? (JToken)massKg.Value : JValue.CreateNull();
+                summary["volume_cm3"] = volumeCm3.HasValue ? (JToken)volumeCm3.Value : JValue.CreateNull();
+                summary["surface_area_cm2"] = areaCm2.HasValue ? (JToken)areaCm2.Value : JValue.CreateNull();
+                if (comMm != null) summary["center_of_mass_mm"] = comMm;
+                if (!string.IsNullOrEmpty(matName)) summary["material_name"] = matName;
+
                 // 3. Optional automated drawing-check verification table!
                 if (expectedChecks != null && expectedChecks.Count > 0)
                 {
@@ -682,13 +711,23 @@ namespace SolidworksExecution.Services
                         if (chk == null) continue;
                         string label = chk.Value<string>("label") ?? "check";
                         string kind = (chk.Value<string>("kind") ?? "").Trim().ToLowerInvariant();
-                        double expectedMm = chk.Value<double?>("expected_mm") ?? 0.0;
-                        double tolMm = chk.Value<double?>("tol_mm") ?? 0.1;
+                        string axisStr = (chk.Value<string>("axis") ?? "").Trim().ToLowerInvariant();
+                        if (kind == "bbox" && (axisStr == "x" || axisStr == "y" || axisStr == "z"))
+                            kind = "bbox_" + axisStr;
+                        double expectedVal = kind == "mass_kg"
+                            ? (chk.Value<double?>("expected_kg") ?? chk.Value<double?>("expected") ?? chk.Value<double?>("expected_mm") ?? 0.0)
+                            : (chk.Value<double?>("expected_mm") ?? chk.Value<double?>("expected") ?? 0.0);
+                        double tolVal = kind == "mass_kg"
+                            ? (chk.Value<double?>("tol_kg") ?? chk.Value<double?>("tol") ?? chk.Value<double?>("tol_mm") ?? 0.05)
+                            : (chk.Value<double?>("tol_mm") ?? chk.Value<double?>("tol") ?? 0.1);
+                        double expectedMm = expectedVal;
+                        double tolMm = tolVal;
 
                         double? actualMm = null;
                         if (kind == "bbox_x") actualMm = wxMm;
                         else if (kind == "bbox_y") actualMm = wyMm;
                         else if (kind == "bbox_z") actualMm = wzMm;
+                        else if (kind == "mass_kg") actualMm = massKg;
                         else if (kind == "diameter" || kind == "hole_diameter" || kind == "boss_diameter")
                         {
                             double bestDiff = double.MaxValue;

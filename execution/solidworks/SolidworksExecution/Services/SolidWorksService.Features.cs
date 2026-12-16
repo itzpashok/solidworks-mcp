@@ -114,7 +114,7 @@ namespace SolidworksExecution.Services
                 // Default a missing depth to 0 so the API call is safe (e.g. a REST through-cut with no depth).
                 double depthVal = depth ?? 0.0;
 
-                // Capture the active sketch name + world normal BEFORE exiting sketch mode.
+                // Capture the active sketch name + world normal + support entity kind BEFORE exiting sketch mode.
                 var activeSketchObj = modelDoc.SketchManager.ActiveSketch as ISketch;
                 string activeProfileSketchName = (activeSketchObj as IFeature)?.Name;
                 if (hasDirVec && activeSketchObj != null && (featureType == "boss" || featureType == "cut"))
@@ -128,10 +128,18 @@ namespace SolidworksExecution.Services
                             double dot = d[6] * dirVec[0] + d[7] * dirVec[1] + d[8] * dirVec[2];
                             if (Math.Abs(dot) > 1e-4)
                             {
+                                // Detect whether sketch sits on a solid FACE (swSelFACES = 2) vs datum/ref plane (4).
                                 // Boss default (reverse=false) extrudes along +normal; reverse=true goes -normal.
-                                // Cut default (reverse=false -> dir=true) cuts along -normal; reverse=true goes +normal.
-                                reverse = (featureType == "boss") ? (dot < 0.0) : (dot > 0.0);
-                                ExecLog.Write($"extrude direction_vec=[{dirVec[0]:F2},{dirVec[1]:F2},{dirVec[2]:F2}] skN=[{d[6]:F2},{d[7]:F2},{d[8]:F2}] dot={dot:F3} -> reverse={reverse}");
+                                // Cut on RefPlane: dir=true (reverse=false) cuts -normal, dir=false (reverse=true) cuts +normal.
+                                // Cut on FACE: SolidWorks' internal default already points INTO the body (-normal) when dir=false (reverse=true)!
+                                int refType = 0;
+                                try { activeSketchObj.GetReferenceEntity(ref refType); } catch { refType = 0; }
+                                bool isFaceSupport = (refType == (int)swSelectType_e.swSelFACES);
+                                if (featureType == "boss")
+                                    reverse = (dot < 0.0);
+                                else
+                                    reverse = isFaceSupport ? (dot < 0.0) : (dot > 0.0);
+                                ExecLog.Write($"extrude direction_vec=[{dirVec[0]:F2},{dirVec[1]:F2},{dirVec[2]:F2}] skN=[{d[6]:F2},{d[7]:F2},{d[8]:F2}] dot={dot:F3} faceSupport={isFaceSupport} -> reverse={reverse}");
                             }
                         }
                     }
@@ -815,9 +823,75 @@ namespace SolidworksExecution.Services
                     }
                 }
 
+                bool skipFailed = p?.Value<bool?>("skip_failed") ?? false;
+                var appliedFeatureNames = new List<string>();
+                var skippedIndices = new List<int>();
+                if (feature == null && skipFailed && indexArray != null && indexArray.Count > 1)
+                {
+                    // Resilient per-edge fallback: apply edge-by-edge so 1 bad/overflow edge never aborts the batch!
+                    var allEdgesRetry = CollectSolidEdges(modelDoc);
+                    for (int i = 0; i < indexArray.Count; i++)
+                    {
+                        int ei = indexArray[i].Value<int>();
+                        if (ei < 0 || ei >= allEdgesRetry.Count) { skippedIndices.Add(ei); continue; }
+                        modelDoc.ClearSelection2(true);
+                        var ent = allEdgesRetry[ei] as IEntity;
+                        if (ent == null || !ent.Select4(false, null)) { skippedIndices.Add(ei); continue; }
+                        IFeature fOne = null;
+                        if (featureType == "fillet")
+                        {
+                            bool prop = tangentPropParam ?? true;
+                            int fOpts = (int)swFeatureFilletOptions_e.swFeatureFilletUniformRadius
+                                      | (prop ? (int)swFeatureFilletOptions_e.swFeatureFilletPropagate : 0);
+                            fOne = modelDoc.FeatureManager.FeatureFillet3(
+                                fOpts, radiusOrDist.Value, 0.0, 0.0,
+                                (int)swFeatureFilletType_e.swFeatureFilletType_Simple, 0, 0,
+                                null, null, null, null, null, null, null) as IFeature;
+                        }
+                        else
+                        {
+                            string cType = (p?.Value<string>("chamfer_type") ?? "distance_angle").ToLowerInvariant();
+                            bool cFlip = p?.Value<bool?>("chamfer_flip") ?? false;
+                            bool prop = tangentPropParam ?? false;
+                            int cOpts = (cFlip ? 1 : 0) | (prop ? 4 : 0);
+                            if (cType == "distance_distance")
+                            {
+                                double d2 = p?.Value<double?>("distance2") ?? radiusOrDist.Value;
+                                fOne = modelDoc.FeatureManager.InsertFeatureChamfer(
+                                    cOpts, (int)swChamferType_e.swChamferDistanceDistance,
+                                    radiusOrDist.Value, 0.0, d2, 0.0, 0.0, 0.0) as IFeature;
+                            }
+                            else
+                            {
+                                double angRad = (p?.Value<double?>("angle") ?? 45.0) * Math.PI / 180.0;
+                                fOne = modelDoc.FeatureManager.InsertFeatureChamfer(
+                                    cOpts, (int)swChamferType_e.swChamferAngleDistance,
+                                    radiusOrDist.Value, angRad, 0.0, 0.0, 0.0, 0.0) as IFeature;
+                            }
+                        }
+                        if (fOne != null)
+                        {
+                            feature = fOne;
+                            appliedFeatureNames.Add(fOne.Name);
+                        }
+                        else skippedIndices.Add(ei);
+                    }
+                    ExecLog.Write($"add_edge_feature skip_failed fallback: applied={appliedFeatureNames.Count} skipped={skippedIndices.Count}");
+                }
+
                 if (feature == null)
                     return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
                         "FEATURE_CREATION_FAILED", $"add_edge_feature '{featureType}' returned null. Ensure the selected edge(s) belong to an existing solid body.");
+
+                var respGeo = appliedFeatureNames.Count > 0
+                    ? new Dictionary<string, object>
+                    {
+                        ["applied_count"] = appliedFeatureNames.Count,
+                        ["skipped_count"] = skippedIndices.Count,
+                        ["skipped_indices"] = skippedIndices,
+                        ["features"] = appliedFeatureNames
+                    }
+                    : null;
 
                 var response = new ExecutionResponse
                 {
@@ -831,9 +905,10 @@ namespace SolidworksExecution.Services
                         ActiveDocument = modelDoc.GetTitle(),
                         DocumentType = "PART",
                         ActiveSketch = null,
-                        Features = new List<string> { feature.Name },
+                        Features = appliedFeatureNames.Count > 0 ? appliedFeatureNames : new List<string> { feature.Name },
                         Dimensions = new List<string>()
                     },
+                    ResultGeometry = respGeo,
                     Error = null
                 };
 

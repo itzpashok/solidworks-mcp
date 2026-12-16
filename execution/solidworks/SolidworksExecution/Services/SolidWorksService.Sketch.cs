@@ -462,10 +462,11 @@ namespace SolidworksExecution.Services
 
                 int done = 0;
                 var counts = new Dictionary<string, int>();
-                // ONE AddToDB bracket around the whole batch (ADR-042 — frozen-exact coordinates, no
-                // pixel-tolerance snapping) and ONE redraw at the end, instead of per segment.
+                // ONE AddToDB + DisplayWhenAdded=false bracket around the whole batch (ADR-042 + SW API perf best practice)
                 bool prevAddToDb = modelDoc.SketchManager.AddToDB;
+                bool prevDispAdded = modelDoc.SketchManager.DisplayWhenAdded;
                 modelDoc.SketchManager.AddToDB = true;
+                modelDoc.SketchManager.DisplayWhenAdded = false;
                 try
                 {
                     for (int i = 0; i < segsTok.Count; i++)
@@ -495,6 +496,7 @@ namespace SolidworksExecution.Services
                 }
                 finally
                 {
+                    modelDoc.SketchManager.DisplayWhenAdded = prevDispAdded;
                     modelDoc.SketchManager.AddToDB = prevAddToDb;
                 }
                 modelDoc.GraphicsRedraw2();
@@ -1096,10 +1098,12 @@ namespace SolidworksExecution.Services
                     }
                 }
 
-                // Recreate segments in a single AddToDB bracket
+                // Recreate segments in a single AddToDB + DisplayWhenAdded=false bracket
                 int created = 0;
                 bool prevAddToDb = modelDoc.SketchManager.AddToDB;
+                bool prevDispAdded = modelDoc.SketchManager.DisplayWhenAdded;
                 modelDoc.SketchManager.AddToDB = true;
+                modelDoc.SketchManager.DisplayWhenAdded = false;
                 try
                 {
                     for (int i = 0; i < segsTok.Count; i++)
@@ -1123,6 +1127,7 @@ namespace SolidworksExecution.Services
                 }
                 finally
                 {
+                    modelDoc.SketchManager.DisplayWhenAdded = prevDispAdded;
                     modelDoc.SketchManager.AddToDB = prevAddToDb;
                 }
 
