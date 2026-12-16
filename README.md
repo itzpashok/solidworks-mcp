@@ -2,7 +2,7 @@
 
 Модернизированный MCP-сервер (Model Context Protocol) для автоматизации 3D-моделирования, анализа, чертежей и сборок в **SolidWorks 2025 / 2026** (полная поддержка русской и английской локализаций).
 
-> Форк [eyfel/mcp-server-solidworks](https://github.com/eyfel/mcp-server-solidworks) (SolidPilot) с расширением с **47 до 79 MCP-инструментов**, **29 типами узлов Feature Graph IR**, бронебойным COM-слоем (Win32 `IOleMessageFilter`, кэширование STA, авторетрай занятости, очистка зомби-процессов), пакетным ускорением (`set_performance_mode`, `DisplayWhenAdded=false`, `planar_only`), спецификациями BOM (`get_bom`), свойствами ЕСКД/ГОСТ (`custom_properties`), переносом на цилиндры (`wrap_feature`), трансформациями тел (`transform_body`), 3D-кривыми XYZ (`curve_through_xyz`), управлением компонентами сборок (`assembly_component_control`), реалистичными покрытиями (`set_appearance`), 3D-гравировкой текста (`add_sketch_text`), кинематическими сопряжениями сборок (`symmetric`, `limit distance`, `lock_rotation`, `gear`, `width`, `screw`), точной метрологией и сверкой с чертежом (`measure_geometry`, `inspect_dimensions_summary`, `capture_orthographic_sheet`), глобальными уравнениями и конфигурациями, проверкой пересечений и массы сборок, прямым редактированием граней, 3D-поверхностями/спиралями, Hole Wizard и ГОСТ-материалами.
+> Форк [eyfel/mcp-server-solidworks](https://github.com/eyfel/mcp-server-solidworks) (SolidPilot) с расширением с **47 до 80 MCP-инструментов**, **29 типами узлов Feature Graph IR**, полноценным чертёжным движком ЕСКД/ГОСТ (`create_drawing` А4–А0, `add_drawing_annotation` с осевыми, обрезкой местных видов `crop_view` и нативной шероховатостью ГОСТ 2.309, 2-точечные размеры с допусками по 3D-координатам, русские виды, точный full-sheet `screenshot`), бронебойным COM-слоем (Win32 `IOleMessageFilter`, кэширование STA, авторетрай занятости, очистка зомби-процессов), пакетным ускорением (`set_performance_mode`, `DisplayWhenAdded=false`, `planar_only`), спецификациями BOM (`get_bom`), свойствами ЕСКД/ГОСТ (`custom_properties`), переносом на цилиндры (`wrap_feature`), трансформациями тел (`transform_body`), 3D-кривыми XYZ (`curve_through_xyz`), управлением компонентами сборок (`assembly_component_control`), реалистичными покрытиями (`set_appearance`), 3D-гравировкой текста (`add_sketch_text`), кинематическими сопряжениями сборок (`symmetric`, `limit distance`, `lock_rotation`, `gear`, `width`, `screw`), точной метрологией и сверкой с чертежом (`measure_geometry`, `inspect_dimensions_summary`, `capture_orthographic_sheet`), глобальными уравнениями и конфигурациями, проверкой пересечений и массы сборок, прямым редактированием граней, 3D-поверхностями/спиралями, Hole Wizard и ГОСТ-материалами.
 > Подробный список всех отличий и исправлений: [CHANGELOG.md](CHANGELOG.md).
 
 ---
@@ -10,7 +10,8 @@
 ## Ключевые возможности
 
 - **Feature Graph IR (`submit_feature_graph`)** — декларативное описание всей детали в одном JSON (или через `graph_path` к файлу на диске) с детерминированной компиляцией, автоматическим `set_performance_mode` для больших графов, геометрическими якорями, серверными фильтрами рёбер (`edge_filter` с `convexity`/`min_length`/`axis`), точными мировыми векторами направления (`direction_vec`), эскизным текстом (`texts`), покрытиями (`appearance`) и автооткатом при ошибке (`rollback_on_error=True`).
-- **79 MCP-инструментов + 13 MCP-ресурсов**:
+- **80 MCP-инструментов + 13 MCP-ресурсов**:
+  - **Чертёжный движок ЕСКД / ГОСТ (v1.4.0):** автовыбор шаблонов и форматов ГОСТ А4–А0, сохранение масштаба листа в штампе (`2:1`), строгие подписи разрезов ГОСТ 2.305 (`А-А`, `Б-Б (1:1)`), русские системные виды (`*Спереди`/`*Сверху`/`*Снизу`/`*Слева`/`*Справа`), 2-точечные размеры по 3D-координатам модели с допусками и `prefer_vertex`/`prefer_sketch`, новый инструмент `add_drawing_annotation` (`note`, нативная шероховатость ГОСТ `surface_finish`, осевые `sketch_line`, обрезка местных видов `crop_view`, `view_info`, `move_view`, `delete_dimensions`, `align_dimensions`, `fill_title_block`) и полный экспорт листа в `screenshot`.
   - **Стабильность, скорость и инженерная автоматизация (v1.3.0):** Win32 `IOleMessageFilter` + 4× COM-ретрай + кэшированный STA (**3–4 мс**) + автоочистка зомби-`SLDWORKS`; `set_performance_mode` (заморозка графики и дерева, ускорение 3–5×), `manage_document_units` (MMGS/IPS/MKS/CGS и точность), `custom_properties` (штампы ГОСТ/ЕСКД/ISO и `"SW-Mass"`), `get_bom` (спецификация `.SLDASM` с массами и материалами), `transform_body` (`move`/`rotate`/`copy`/`scale`), `wrap_feature` (гравировка/выдавливание эскиза и текста на цилиндры), `curve_through_xyz` (3D-сплайн по XYZ), `assembly_component_control` (`fix`/`float`/`suppress`/`hide`/`show`/`set_config`/`move_transform`), диагностика сопряжений и DOF сборок в `check_model_health`, проверка массы в `inspect_dimensions_summary`, `add_edge_feature(skip_failed=True)`, `analyze_model(faces, planar_only=True)` и сопряжения `gear`/`width`/`screw`.
   - **Покрытия, 3D-гравировка и кинематика сборок (v1.2.0):** `set_appearance` (10 пресетов покрытий: `black_oxide`, `dark_steel`, `gunmetal`, `machined_steel`, `white_engraving` и др. на деталь/тело/грани/фичи), `add_sketch_text` (3D-гравировка и маркировка), `add_mate` с **`symmetric`**, **граничным расстоянием (`min_value`/`max_value`)** и **`lock_rotation`**, `analyze_assembly("mass")`, `extrude_feature(direction_vec)` и мировая turntable-камера (`iso_left`, `iso_back`, `bottom_iso`, `zoom_padding`).
   - **Метрология и сверка с чертежом (v1.1.0):** `measure_geometry` (рулетка `IMeasure` между гранями/рёбрами/плоскостями + замер толщины стенок лучом `wall_thickness`), `inspect_dimensions_summary` («паспорт детали»: точный аналитический `bbox`, все цилиндры `boss`/`hole`, уровни плоскостей X/Y/Z, скругления, конусы и автоматическая таблица проверок `expected_checks` PASS/FAIL), `capture_orthographic_sheet` (единая 2×2 карточка: Спереди + Сверху + Разрез + Изометрия + габариты).
@@ -28,7 +29,7 @@
 ```mermaid
 flowchart TD
     AI["AI-клиент (Antigravity · Claude Desktop · Cursor)"]
-    ADAPT["adapters/claude/server.py<br/>Python MCP SDK (79 tools · 13 resources)"]
+    ADAPT["adapters/claude/server.py<br/>Python MCP SDK (80 tools · 13 resources)"]
     COMP["compiler/solidworks/pycompiler<br/>Детерминированный IR-компилятор + резолвер"]
     EXE["execution/solidworks/SolidworksExecution.exe<br/>C# .NET 4.8 · HTTP REST :5000 · STA-поток"]
     SW["SolidWorks 2025 / 2026 (COM API)"]
@@ -45,7 +46,7 @@ flowchart TD
 | Контракты и IR-схема | `cad-planner/` | JSON / Python | Схема Feature Graph IR (`feature-graph.schema.json`), рецепты (`recipe-usage.md`), чтение DXF/DWG |
 | IR-компилятор | `compiler/solidworks/pycompiler/` | Python | Валидация IR, трансляция узлов в команды, резолвер граней/рёбер/осей |
 | Исполнительный сервер | `execution/solidworks/` | C# (.NET 4.8) | Единственный слой, работающий с SolidWorks COM API (строго в одном STA-потоке) |
-| MCP-адаптер | `adapters/claude/` | Python | MCP-сервер (79 инструментов, 13 ресурсов), автозапуск `SolidworksExecution.exe` |
+| MCP-адаптер | `adapters/claude/` | Python | MCP-сервер (80 инструментов, 13 ресурсов), автозапуск `SolidworksExecution.exe` |
 
 ---
 
@@ -149,7 +150,7 @@ Invoke-RestMethod http://localhost:5000/health
 
 ---
 
-## Список MCP-инструментов (79)
+## Список MCP-инструментов (80)
 
 > Все линейные размеры в API и Feature Graph IR — в **метрах** (`0.01 = 10 мм`). Углы в низкоуровневых инструментах — в **градусах**, в IR (`revolve`, `chamfer`, `draft`, `sketched_bend`, `mate`) — в **радианах**.
 
@@ -196,8 +197,8 @@ Invoke-RestMethod http://localhost:5000/health
 - **`get_bom`** *(v1.3.0)* — структурированная спецификация (BOM) с массами, материалами и свойствами
 - **`assembly_component_control`** *(v1.3.0)* — `fix`/`float`/`suppress`/`hide`/`show`/`delete`/`set_config`/`move_transform`
 
-### Чертежи и экспорт (12)
-- `create_drawing`, `add_drawing_view`, `add_flat_pattern_view`, `add_drawing_dimension`, `auto_dimension_drawing`, `auto_center_marks`, `add_hole_callout`, `add_section_view`, `analyze_drawing`, `analyze_slddrw_test`, `export_document`, `batch_export`
+### Чертежи и экспорт (13)
+- `create_drawing`, `add_drawing_view`, `add_flat_pattern_view`, `add_drawing_dimension`, `add_drawing_annotation` *(v1.4.0)*, `auto_dimension_drawing`, `auto_center_marks`, `add_hole_callout`, `add_section_view`, `analyze_drawing`, `analyze_slddrw_test`, `export_document`, `batch_export`
 
 ---
 
@@ -264,7 +265,7 @@ $env:PYTHONPATH = ".\adapters\claude;.\compiler\solidworks"
 ```
 
 Ожидаемый результат:
-- `test_schema_contract.py` — `OK - 79 tools in sync; 13 resources + 1 template in sync`
+- `test_schema_contract.py` — `OK - 80 tools in sync; 13 resources + 1 template in sync`
 - `test_ir_schema_contract.py` — `OK - 24 vocabulary sets / 131 tokens in sync`
 - `test_compiler.py` — `59/59 passed`
 

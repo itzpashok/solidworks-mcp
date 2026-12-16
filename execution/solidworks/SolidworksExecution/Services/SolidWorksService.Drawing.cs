@@ -14,6 +14,94 @@ namespace SolidworksExecution.Services
     public partial class SolidWorksService
     {
 
+        private static string FindSheetFormatPath(string paperSize, string standard)
+        {
+            string ps = (paperSize ?? "A3").Trim().ToLowerInvariant();
+            string std = (standard ?? "gost").Trim().ToLowerInvariant();
+            if (std == "none") return "";
+
+            string baseDir = System.IO.Path.Combine(
+                System.Environment.GetFolderPath(System.Environment.SpecialFolder.CommonApplicationData),
+                "SOLIDWORKS");
+            if (!System.IO.Directory.Exists(baseDir)) return "";
+
+            // Preferred filename patterns (Russian lang dir first, then English)
+            var candidates = new List<string>();
+            if (std == "gost")
+            {
+                if (ps == "a4" || ps == "a4_portrait") candidates.Add("a4 - gost_sh1_port.slddrt");
+                else if (ps == "a3_portrait")          candidates.Add("a3 - gost_sh1_port.slddrt");
+                else if (ps == "a2")                   candidates.Add("a2 - gost_sh1_land.slddrt");
+                else if (ps == "a1")                   candidates.Add("a1 - gost_sh1_land.slddrt");
+                else if (ps == "a0")                   candidates.Add("a0 - gost_sh1_land.slddrt");
+                else                                   candidates.Add("a3 - gost_sh1_land.slddrt");
+            }
+            if (std == "iso" || std == "gost")
+            {
+                string pBase = ps.StartsWith("a4") ? "a4" : (ps.StartsWith("a2") ? "a2" : (ps.StartsWith("a1") ? "a1" : (ps.StartsWith("a0") ? "a0" : "a3")));
+                candidates.Add($"{pBase} - iso.slddrt");
+                candidates.Add($"{pBase} - landscape.slddrt");
+            }
+            if (std == "ansi")
+            {
+                candidates.Add("b - landscape.slddrt");
+                candidates.Add("a - landscape.slddrt");
+            }
+
+            try
+            {
+                var allFiles = System.IO.Directory.GetFiles(baseDir, "*.slddrt", System.IO.SearchOption.AllDirectories);
+                foreach (var pat in candidates)
+                {
+                    // Prefer Russian sheetformat folder when present
+                    foreach (var f in allFiles)
+                    {
+                        if (f.IndexOf("\\russian\\", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                            string.Equals(System.IO.Path.GetFileName(f), pat, StringComparison.OrdinalIgnoreCase))
+                            return f;
+                    }
+                    foreach (var f in allFiles)
+                    {
+                        if (string.Equals(System.IO.Path.GetFileName(f), pat, StringComparison.OrdinalIgnoreCase))
+                            return f;
+                    }
+                }
+            }
+            catch { }
+            return "";
+        }
+
+        private static string FindDrawingTemplatePath(ISldWorks sw, string standard)
+        {
+            string std = (standard ?? "gost").Trim().ToLowerInvariant();
+            string baseDir = System.IO.Path.Combine(
+                System.Environment.GetFolderPath(System.Environment.SpecialFolder.CommonApplicationData),
+                "SOLIDWORKS");
+
+            if (std == "gost" && System.IO.Directory.Exists(baseDir))
+            {
+                try
+                {
+                    var found = System.IO.Directory.GetFiles(baseDir, "*gost*part*.drwdot", System.IO.SearchOption.AllDirectories);
+                    if (found.Length > 0) return found[0];
+                    found = System.IO.Directory.GetFiles(baseDir, "*gost*.drwdot", System.IO.SearchOption.AllDirectories);
+                    if (found.Length > 0) return found[0];
+                }
+                catch { }
+            }
+
+            string defTpl = sw.GetUserPreferenceStringValue((int)swUserPreferenceStringValue_e.swDefaultTemplateDrawing);
+            if (!string.IsNullOrEmpty(defTpl) && System.IO.File.Exists(defTpl))
+                return defTpl;
+
+            if (System.IO.Directory.Exists(baseDir))
+            {
+                var all = System.IO.Directory.GetFiles(baseDir, "*.drwdot", System.IO.SearchOption.AllDirectories);
+                if (all.Length > 0) return all[0];
+            }
+            return "";
+        }
+
         public ExecutionResponse CreateDrawing(ToolRequest request)
         {
             if (_guard.IsDuplicate(request.OperationId))
@@ -31,32 +119,115 @@ namespace SolidworksExecution.Services
             {
                 var p = request.Params as JObject;
                 string modelPath = p?.Value<string>("model_path") ?? "";
+                string paperSize = (p?.Value<string>("paper_size") ?? "A3").Trim().ToUpperInvariant();
+                string standard = (p?.Value<string>("standard") ?? "gost").Trim().ToLowerInvariant();
+                double scale = p?.Value<double?>("scale") ?? 1.0;
+                if (scale <= 0) scale = 1.0;
+                bool firstAngle = p?.Value<bool?>("first_angle") ?? (standard != "ansi");
 
-                // Discover drawing template (.drwdot) — same pattern as OpenNewPart
-                string templatePath = _solidWorks.GetUserPreferenceStringValue(
-                    (int)swUserPreferenceStringValue_e.swDefaultTemplateDrawing);
+                // Discover drawing template (.drwdot)
+                string templatePath = FindDrawingTemplatePath(_solidWorks, standard);
+                if (string.IsNullOrEmpty(templatePath))
+                    return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                        "TEMPLATE_NOT_FOUND",
+                        "No drawing template (.drwdot) found. Set a default drawing template in SolidWorks → Tools → Options → Default Templates.");
 
-                if (string.IsNullOrEmpty(templatePath) || !System.IO.File.Exists(templatePath))
+                // Resolve exact paper dimensions and swDwgPaperSizes_e
+                int swPaper = (int)swDwgPaperSizes_e.swDwgPaperA3size;
+                double w = 0.420, h = 0.297;
+                switch (paperSize)
                 {
-                    string templatesDir = System.IO.Path.Combine(
-                        System.Environment.GetFolderPath(System.Environment.SpecialFolder.CommonApplicationData),
-                        "SolidWorks");
-                    var found = System.IO.Directory.GetFiles(templatesDir, "*.drwdot",
-                        System.IO.SearchOption.AllDirectories);
-                    if (found.Length == 0)
-                        return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
-                            "TEMPLATE_NOT_FOUND",
-                            "No drawing template (.drwdot) found. Set a default drawing template in SolidWorks → Tools → Options → Default Templates.");
-                    templatePath = found[0];
+                    case "A4":
+                    case "A4_PORTRAIT":  swPaper = (int)swDwgPaperSizes_e.swDwgPaperA4sizeVertical; w = 0.210; h = 0.297; break;
+                    case "A4_LANDSCAPE": swPaper = (int)swDwgPaperSizes_e.swDwgPaperA4size;         w = 0.297; h = 0.210; break;
+                    case "A3_PORTRAIT":  swPaper = (int)swDwgPaperSizes_e.swDwgPapersUserDefined;   w = 0.297; h = 0.420; break;
+                    case "A2":           swPaper = (int)swDwgPaperSizes_e.swDwgPaperA2size;         w = 0.594; h = 0.420; break;
+                    case "A1":           swPaper = (int)swDwgPaperSizes_e.swDwgPaperA1size;         w = 0.841; h = 0.594; break;
+                    case "A0":           swPaper = (int)swDwgPaperSizes_e.swDwgPaperA0size;         w = 1.189; h = 0.841; break;
+                    default:             swPaper = (int)swDwgPaperSizes_e.swDwgPaperA3size;         w = 0.420; h = 0.297; break;
                 }
 
-                // A3 paper (297x420mm), scale 1:1
-                object doc = _solidWorks.NewDocument(templatePath,
-                    (int)swDwgPaperSizes_e.swDwgPapersUserDefined, 0.420, 0.297);
+                object doc = _solidWorks.NewDocument(templatePath, swPaper, w, h);
                 var modelDoc = doc as IModelDoc2;
                 if (modelDoc == null)
                     return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
                         "DOCUMENT_CREATION_FAILED", "SolidWorks NewDocument returned null for drawing template.");
+
+                var drawingDoc = modelDoc as IDrawingDoc;
+                string sheetFormat = FindSheetFormatPath(paperSize, standard);
+                string sheetName = "";
+                if (drawingDoc != null)
+                {
+                    var sheet = drawingDoc.GetCurrentSheet() as ISheet;
+                    sheetName = sheet != null ? sheet.GetName() : "Sheet1";
+                    double s1 = scale >= 1.0 ? scale : 1.0;
+                    double s2 = scale >= 1.0 ? 1.0 : Math.Round(1.0 / scale, 4);
+                    int tplIn = !string.IsNullOrEmpty(sheetFormat)
+                        ? (int)swDwgTemplates_e.swDwgTemplateCustom
+                        : (int)swDwgTemplates_e.swDwgTemplateNone;
+                    try
+                    {
+                        drawingDoc.SetupSheet5(sheetName, swPaper, tplIn, s1, s2, firstAngle,
+                            sheetFormat, w, h, "", true);
+                        var shAfter = drawingDoc.GetCurrentSheet() as ISheet;
+                        if (shAfter != null)
+                        {
+                            shAfter.SetScale(s1, s2, false, false);
+                        }
+                    }
+                    catch { }
+                    try
+                    {
+                        if (standard == "gost")
+                        {
+                            modelDoc.Extension.SetUserPreferenceInteger(
+                                (int)swUserPreferenceIntegerValue_e.swDetailingDimensionStandard,
+                                (int)swUserPreferenceOption_e.swDetailingNoOptionSpecified,
+                                (int)swDetailingStandard_e.swDetailingStandardGOST);
+                            // Remove trailing zeroes on zero tolerance (GOST: "+0,238" without "0,000")
+                            modelDoc.Extension.SetUserPreferenceInteger(
+                                (int)swUserPreferenceIntegerValue_e.swDetailingDimTrailingZero,
+                                (int)swUserPreferenceOption_e.swDetailingNoOptionSpecified,
+                                (int)swDetailingDimTrailingZero_e.swDimRemoveTrailingZeroes);
+                            // ESKD / GOST 2.305-2008 view labels: "А-А" (or "Б-Б (1:1)") without "СЕЧЕНИЕ"/"МАСШТАБ" prefixes
+                            // Section views: PerStandard=false(242), Stacked=false(243), AboveView=true(338),
+                            // Name=none(245->0), Label=X-X(246->2), Scale=none(247->0), Delimiter=(X:X)(248->3)
+                            modelDoc.Extension.SetUserPreferenceToggle(242, 0, false);
+                            modelDoc.Extension.SetUserPreferenceToggle(243, 0, false);
+                            modelDoc.Extension.SetUserPreferenceToggle(338, 0, true);
+                            modelDoc.Extension.SetUserPreferenceInteger(245, 0, 0);
+                            modelDoc.Extension.SetUserPreferenceInteger(246, 0, 2);
+                            modelDoc.Extension.SetUserPreferenceInteger(247, 0, 0);
+                            modelDoc.Extension.SetUserPreferenceInteger(248, 0, 3);
+                            // Detail views: PerStandard=false(240), Stacked=false(241), AboveView=true(337),
+                            // Name=none(241->0), Label=X(242->1), Scale=none(243->0), Delimiter=(X:X)(244->3)
+                            modelDoc.Extension.SetUserPreferenceToggle(240, 0, false);
+                            modelDoc.Extension.SetUserPreferenceToggle(241, 0, false);
+                            modelDoc.Extension.SetUserPreferenceToggle(337, 0, true);
+                            modelDoc.Extension.SetUserPreferenceInteger(241, 0, 0);
+                            modelDoc.Extension.SetUserPreferenceInteger(242, 0, 1);
+                            modelDoc.Extension.SetUserPreferenceInteger(243, 0, 0);
+                            modelDoc.Extension.SetUserPreferenceInteger(244, 0, 3);
+                            // Auxiliary views: PerStandard=false(244), Stacked=false(245), AboveView=true(339),
+                            // Name=none(249->0), Label=X(250->1), Scale=none(251->0), Delimiter=(X:X)(252->3)
+                            modelDoc.Extension.SetUserPreferenceToggle(244, 0, false);
+                            modelDoc.Extension.SetUserPreferenceToggle(245, 0, false);
+                            modelDoc.Extension.SetUserPreferenceToggle(339, 0, true);
+                            modelDoc.Extension.SetUserPreferenceInteger(249, 0, 0);
+                            modelDoc.Extension.SetUserPreferenceInteger(250, 0, 1);
+                            modelDoc.Extension.SetUserPreferenceInteger(251, 0, 0);
+                            modelDoc.Extension.SetUserPreferenceInteger(252, 0, 3);
+                        }
+                        // Ensure MMGS units on drawing
+                        modelDoc.Extension.SetUserPreferenceInteger(
+                            (int)swUserPreferenceIntegerValue_e.swUnitSystem,
+                            (int)swUserPreferenceOption_e.swDetailingNoOptionSpecified,
+                            (int)swUnitSystem_e.swUnitSystem_MMGS);
+                    }
+                    catch { }
+                    modelDoc.ForceRebuild3(false);
+                    modelDoc.ViewZoomtofit2();
+                }
 
                 var response = new ExecutionResponse
                 {
@@ -70,8 +241,20 @@ namespace SolidworksExecution.Services
                         ActiveDocument = modelDoc.GetTitle(),
                         DocumentType = "DRAWING",
                         ActiveSketch = null,
-                        Features = new List<string>(),
+                        Features = new List<string> { sheetName },
                         Dimensions = new List<string>()
+                    },
+                    ResultGeometry = new Dictionary<string, object>
+                    {
+                        ["sheet_name"] = sheetName,
+                        ["paper_size"] = paperSize,
+                        ["width_mm"] = Math.Round(w * 1000.0, 1),
+                        ["height_mm"] = Math.Round(h * 1000.0, 1),
+                        ["scale"] = scale,
+                        ["standard"] = standard,
+                        ["first_angle"] = firstAngle,
+                        ["template"] = System.IO.Path.GetFileName(templatePath),
+                        ["sheet_format"] = string.IsNullOrEmpty(sheetFormat) ? "" : System.IO.Path.GetFileName(sheetFormat)
                     },
                     Error = null
                 };
@@ -124,17 +307,18 @@ namespace SolidworksExecution.Services
                     return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
                         "NOT_A_DRAWING", "Active document is not a drawing. Call create_drawing first.");
 
-                // Map view_type to SolidWorks named view string
+                // Map view_type to SolidWorks named view strings (English + Russian localization fallback)
                 string swViewName;
+                string swViewNameRu;
                 switch (viewType)
                 {
-                    case "front":      swViewName = "*Front";     break;
-                    case "top":        swViewName = "*Top";       break;
-                    case "right":      swViewName = "*Right";     break;
-                    case "isometric":  swViewName = "*Isometric"; break;
-                    case "back":       swViewName = "*Back";      break;
-                    case "bottom":     swViewName = "*Bottom";    break;
-                    case "left":       swViewName = "*Left";      break;
+                    case "front":      swViewName = "*Front";     swViewNameRu = "*Спереди";   break;
+                    case "top":        swViewName = "*Top";       swViewNameRu = "*Сверху";    break;
+                    case "right":      swViewName = "*Right";     swViewNameRu = "*Справа";    break;
+                    case "isometric":  swViewName = "*Isometric"; swViewNameRu = "*Изометрия"; break;
+                    case "back":       swViewName = "*Back";      swViewNameRu = "*Сзади";     break;
+                    case "bottom":     swViewName = "*Bottom";    swViewNameRu = "*Снизу";     break;
+                    case "left":       swViewName = "*Left";      swViewNameRu = "*Слева";     break;
                     default:
                         return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
                             "UNSUPPORTED_VIEW_TYPE",
@@ -163,13 +347,51 @@ namespace SolidworksExecution.Services
                     return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
                         "MODEL_NOT_FOUND", "model_path not provided and no open part document found. Provide model_path or open a part first.");
 
+                // Preserve current sheet scale across CreateDrawViewFromModelView3 (SolidWorks auto-scaling
+                // overwrites the sheet scale to 1:1 when the very first view is inserted on an empty sheet!).
+                double origS1 = 1.0, origS2 = 1.0;
+                bool hasOrigSheetScale = false;
+                var curSheet = drawingDoc.GetCurrentSheet() as ISheet;
+                if (curSheet != null)
+                {
+                    var shProps = curSheet.GetProperties2() as double[];
+                    if (shProps != null && shProps.Length >= 4 && shProps[2] > 0 && shProps[3] > 0)
+                    {
+                        origS1 = shProps[2];
+                        origS2 = shProps[3];
+                        hasOrigSheetScale = true;
+                    }
+                }
+
                 var view = drawingDoc.CreateDrawViewFromModelView3(modelPath, swViewName, posX, posY, 0.0) as IView;
+                if (view == null && !string.IsNullOrEmpty(swViewNameRu))
+                    view = drawingDoc.CreateDrawViewFromModelView3(modelPath, swViewNameRu, posX, posY, 0.0) as IView;
                 if (view == null)
                     return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
-                        "VIEW_CREATION_FAILED", $"CreateDrawViewFromModelView3 returned null for view '{viewType}'. Ensure model_path is saved to disk.");
+                        "VIEW_CREATION_FAILED", $"CreateDrawViewFromModelView3 returned null for view '{viewType}' ('{swViewName}'/'{swViewNameRu}'). Ensure model_path is saved to disk.");
 
-                // Apply scale
-                view.ScaleDecimal = scale;
+                // Restore sheet scale if SolidWorks auto-scaled the sheet, then link view to sheet scale when matching
+                if (hasOrigSheetScale && curSheet != null)
+                {
+                    var shPropsAfter = curSheet.GetProperties2() as double[];
+                    if (shPropsAfter != null && shPropsAfter.Length >= 4 &&
+                        (Math.Abs(shPropsAfter[2] - origS1) > 1e-4 || Math.Abs(shPropsAfter[3] - origS2) > 1e-4))
+                    {
+                        try { curSheet.SetScale(origS1, origS2, false, false); } catch { }
+                    }
+                }
+
+                // Apply scale (use sheet scale when identical so section/view labels omit redundant scale text)
+                double sheetScale = (hasOrigSheetScale && origS2 > 1e-9) ? (origS1 / origS2) : 1.0;
+                if (hasOrigSheetScale && Math.Abs(scale - sheetScale) < 1e-4)
+                {
+                    try { view.UseSheetScale = 1; } catch { view.ScaleDecimal = scale; }
+                }
+                else
+                {
+                    try { view.UseSheetScale = 0; } catch { }
+                    view.ScaleDecimal = scale;
+                }
 
                 // Apply display mode (drafting convention). swDisplayMode_e:
                 //   0=WIREFRAME, 1=HIDDEN_GREYED (Hidden Lines Visible/HLV), 2=HIDDEN (Hidden Lines Removed/HLR),
@@ -370,6 +592,106 @@ namespace SolidworksExecution.Services
             }
         }
 
+        private IView FindDrawingViewByName(IDrawingDoc drawingDoc, string viewName)
+        {
+            if (drawingDoc == null || string.IsNullOrWhiteSpace(viewName)) return null;
+            var v = drawingDoc.GetFirstView() as IView;
+            while (v != null)
+            {
+                if (string.Equals(v.Name, viewName.Trim(), StringComparison.OrdinalIgnoreCase))
+                    return v;
+                v = v.GetNextView() as IView;
+            }
+            return null;
+        }
+
+        private bool ProjectModelPointToSheet(IView view, double[] modelPt, out double sx, out double sy)
+        {
+            sx = 0; sy = 0;
+            if (view == null || modelPt == null || modelPt.Length < 3) return false;
+            try
+            {
+                var mathUtil = _solidWorks.IGetMathUtility() as IMathUtility;
+                var xform = view.ModelToViewTransform as IMathTransform;
+                if (mathUtil == null || xform == null) return false;
+                var mp = mathUtil.CreatePoint(new double[] { modelPt[0], modelPt[1], modelPt[2] }) as IMathPoint;
+                var sp = mp?.MultiplyTransform(xform) as IMathPoint;
+                var arr = sp?.ArrayData as double[];
+                if (arr != null && arr.Length >= 2)
+                {
+                    sx = arr[0];
+                    sy = arr[1];
+                    return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private static double[] ParseVec3(JToken tok)
+        {
+            if (tok == null || tok.Type == JTokenType.Null) return null;
+            JArray arr = tok as JArray;
+            if (arr == null && tok.Type == JTokenType.String)
+            {
+                string s = tok.Value<string>();
+                if (string.IsNullOrWhiteSpace(s)) return null;
+                arr = JArray.Parse(s);
+            }
+            if (arr == null || arr.Count < 3) return null;
+            return new double[] { arr[0].Value<double>(), arr[1].Value<double>(), arr[2].Value<double>() };
+        }
+
+        private bool SelectDrawingEntityNear(IModelDoc2 modelDoc, double sx, double sy, bool append, bool preferVertex = false, bool preferSketch = false)
+        {
+            string[] types = preferSketch
+                ? new[] { "SKETCHSEGMENT", "CENTERLINE", "SKETCHPOINT", "EDGE", "VERTEX" }
+                : preferVertex
+                    ? new[] { "VERTEX", "EDGE", "SILHOUETTE", "SKETCHSEGMENT", "CENTERLINE" }
+                    : new[] { "EDGE", "SILHOUETTE", "VERTEX", "SKETCHSEGMENT", "CENTERLINE" };
+            foreach (var t in types)
+            {
+                if (modelDoc.Extension.SelectByID2("", t, sx, sy, 0, append, 0, null, 0))
+                    return true;
+            }
+            // Small ring search (±0.35mm on sheet) to absorb silhouette/curve tessellation offset
+            double[] offsets = new[] { 0.00035, -0.00035, 0.0007, -0.0007 };
+            string primary = preferSketch ? "SKETCHSEGMENT" : (preferVertex ? "VERTEX" : "EDGE");
+            string secondary = preferSketch ? "CENTERLINE" : "SILHOUETTE";
+            foreach (double d in offsets)
+            {
+                if (modelDoc.Extension.SelectByID2("", primary, sx + d, sy, 0, append, 0, null, 0)) return true;
+                if (modelDoc.Extension.SelectByID2("", primary, sx, sy + d, 0, append, 0, null, 0)) return true;
+                if (modelDoc.Extension.SelectByID2("", secondary, sx + d, sy, 0, append, 0, null, 0)) return true;
+                if (modelDoc.Extension.SelectByID2("", secondary, sx, sy + d, 0, append, 0, null, 0)) return true;
+            }
+            return false;
+        }
+
+        private bool SheetToViewSketchPoint(IView view, double sx, double sy, out double vx, out double vy)
+        {
+            vx = 0; vy = 0;
+            if (view == null) return false;
+            try
+            {
+                var mathUtil = _solidWorks.IGetMathUtility() as IMathUtility;
+                var sk = view.GetSketch() as ISketch;
+                var skXf = sk?.ModelToSketchTransform as IMathTransform;
+                if (mathUtil == null || skXf == null) return false;
+                var sp = mathUtil.CreatePoint(new double[] { sx, sy, 0.0 }) as IMathPoint;
+                var vp = sp?.MultiplyTransform(skXf) as IMathPoint;
+                var arr = vp?.ArrayData as double[];
+                if (arr != null && arr.Length >= 2)
+                {
+                    vx = arr[0];
+                    vy = arr[1];
+                    return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
         public ExecutionResponse AddDrawingDimension(ToolRequest request)
         {
             if (_guard.IsDuplicate(request.OperationId))
@@ -386,63 +708,223 @@ namespace SolidworksExecution.Services
             try
             {
                 var p = request.Params as JObject;
+                string viewName = p?.Value<string>("view_name") ?? "";
                 double? px = p?.Value<double?>("px");
                 double? py = p?.Value<double?>("py");
+                double? px2 = p?.Value<double?>("px2");
+                double? py2 = p?.Value<double?>("py2");
+                double[] mp1 = ParseVec3(p?["model_p1"]);
+                double[] mp2 = ParseVec3(p?["model_p2"]);
                 double? value = p?.Value<double?>("value");
                 double labelOffsetX = p?.Value<double?>("label_offset_x") ?? 0.0;
                 double labelOffsetY = p?.Value<double?>("label_offset_y") ?? -0.015;
-
-                if (px == null || py == null || value == null)
-                    return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
-                        "MISSING_PARAMETER", "px, py, and value are required.");
+                double? textX = p?.Value<double?>("text_x");
+                double? textY = p?.Value<double?>("text_y");
+                string dimType = (p?.Value<string>("dim_type") ?? "smart").Trim().ToLowerInvariant();
+                string prefix = p?.Value<string>("prefix") ?? "";
+                string suffix = p?.Value<string>("suffix") ?? "";
+                string calloutAbove = p?.Value<string>("callout_above") ?? "";
+                string calloutBelow = p?.Value<string>("callout_below") ?? "";
+                string overrideText = p?.Value<string>("override_text") ?? "";
+                string tolType = (p?.Value<string>("tol_type") ?? "none").Trim().ToLowerInvariant();
+                double? tolUpper = p?.Value<double?>("tol_upper");
+                double? tolLower = p?.Value<double?>("tol_lower");
+                string tolUnit = (p?.Value<string>("tol_unit") ?? "mm").Trim().ToLowerInvariant();
+                int decimals = p?.Value<int?>("decimals") ?? -1;
+                int tolDecimals = p?.Value<int?>("tol_decimals") ?? -1;
+                bool asDiameter = p?.Value<bool?>("as_diameter") ?? false;
+                bool preferVertex1 = p?.Value<bool?>("prefer_vertex1") ?? false;
+                bool preferVertex2 = p?.Value<bool?>("prefer_vertex2") ?? false;
+                bool preferSketch1 = p?.Value<bool?>("prefer_sketch1") ?? false;
+                bool preferSketch2 = p?.Value<bool?>("prefer_sketch2") ?? false;
 
                 var modelDoc = _solidWorks.IActiveDoc2 as IModelDoc2;
                 if (modelDoc == null)
                     return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
                         "NO_ACTIVE_DOCUMENT", "No active document found in SolidWorks.");
 
-                if (!(modelDoc is IDrawingDoc))
+                var drawingDoc = modelDoc as IDrawingDoc;
+                if (drawingDoc == null)
                     return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
                         "NOT_A_DRAWING", "Active document is not a drawing. Use add_dimension for part/sketch dimensions.");
 
+                IView targetView = null;
+                if (!string.IsNullOrWhiteSpace(viewName))
+                {
+                    targetView = FindDrawingViewByName(drawingDoc, viewName);
+                    if (targetView == null)
+                        return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                            "VIEW_NOT_FOUND", $"Drawing view '{viewName}' not found.");
+                    drawingDoc.ActivateView(targetView.Name);
+                }
+
+                // Resolve sheet coords from model_p1/model_p2 if supplied
+                if (mp1 != null)
+                {
+                    if (targetView == null)
+                        return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                            "MISSING_PARAMETER", "view_name is required when using model_p1 / model_p2.");
+                    double sx1, sy1;
+                    if (!ProjectModelPointToSheet(targetView, mp1, out sx1, out sy1))
+                        return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                            "TRANSFORM_FAILED", $"Failed to project model_p1 on view '{targetView.Name}'.");
+                    px = sx1; py = sy1;
+                }
+                if (mp2 != null)
+                {
+                    if (targetView == null)
+                        return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                            "MISSING_PARAMETER", "view_name is required when using model_p1 / model_p2.");
+                    double sx2, sy2;
+                    if (!ProjectModelPointToSheet(targetView, mp2, out sx2, out sy2))
+                        return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                            "TRANSFORM_FAILED", $"Failed to project model_p2 on view '{targetView.Name}'.");
+                    px2 = sx2; py2 = sy2;
+                }
+
+                if (px == null || py == null)
+                    return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                        "MISSING_PARAMETER", "Provide (px, py) or (view_name + model_p1).");
+
                 modelDoc.ClearSelection2(true);
-                modelDoc.GraphicsRedraw2();
 
                 bool prevInputDimVal = _solidWorks.GetUserPreferenceToggle(
                     (int)swUserPreferenceToggle_e.swInputDimValOnCreate);
                 _solidWorks.SetUserPreferenceToggle(
                     (int)swUserPreferenceToggle_e.swInputDimValOnCreate, false);
 
-                // Drawing views project the model as EDGE entities (not SKETCHSEGMENT). Try EDGE first,
-                // then SILHOUETTE (curved-body outlines), then SKETCHSEGMENT for sketched drawing geometry.
-                bool selected = modelDoc.Extension.SelectByID2(
-                    "", "EDGE", px.Value, py.Value, 0, false, 0, null, 0);
-                if (!selected)
-                    selected = modelDoc.Extension.SelectByID2(
-                        "", "SILHOUETTE", px.Value, py.Value, 0, false, 0, null, 0);
-                if (!selected)
-                    selected = modelDoc.Extension.SelectByID2(
-                        "", "SKETCHSEGMENT", px.Value, py.Value, 0, false, 0, null, 0);
+                IDisplayDimension dim = null;
+                double tx = textX ?? (px.Value + labelOffsetX);
+                double ty = textY ?? (py.Value + labelOffsetY);
 
-                if (!selected)
+                try
+                {
+                    bool sel1 = SelectDrawingEntityNear(modelDoc, px.Value, py.Value, false, preferVertex1, preferSketch1);
+                    if (!sel1)
+                        return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                            "SEGMENT_NOT_FOUND", $"No drawing edge/segment found at or near sheet ({px.Value:F4}, {py.Value:F4}).");
+
+                    if (px2.HasValue && py2.HasValue)
+                    {
+                        bool sel2 = SelectDrawingEntityNear(modelDoc, px2.Value, py2.Value, true, preferVertex2, preferSketch2);
+                        if (!sel2)
+                            return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                                "SEGMENT_NOT_FOUND", $"No second drawing edge/segment found at or near sheet ({px2.Value:F4}, {py2.Value:F4}).");
+                    }
+
+                    switch (dimType)
+                    {
+                        case "horizontal": dim = modelDoc.AddHorizontalDimension2(tx, ty, 0) as IDisplayDimension; break;
+                        case "vertical":   dim = modelDoc.AddVerticalDimension2(tx, ty, 0) as IDisplayDimension; break;
+                        case "diameter":   dim = modelDoc.AddDiameterDimension2(tx, ty, 0) as IDisplayDimension; break;
+                        case "radius":     dim = modelDoc.AddRadialDimension2(tx, ty, 0) as IDisplayDimension; break;
+                        default:           dim = modelDoc.AddDimension2(tx, ty, 0) as IDisplayDimension; break;
+                    }
+                    if (dim == null && dimType != "smart")
+                        dim = modelDoc.AddDimension2(tx, ty, 0) as IDisplayDimension;
+                }
+                finally
                 {
                     _solidWorks.SetUserPreferenceToggle(
                         (int)swUserPreferenceToggle_e.swInputDimValOnCreate, prevInputDimVal);
-                    return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
-                        "SEGMENT_NOT_FOUND", $"No drawing edge/segment found at or near ({px.Value}, {py.Value}). Ensure the point lies on a projected model edge in a view.");
                 }
-
-                var dim = modelDoc.AddDimension2(px.Value + labelOffsetX, py.Value + labelOffsetY, 0) as IDisplayDimension;
-                _solidWorks.SetUserPreferenceToggle(
-                    (int)swUserPreferenceToggle_e.swInputDimValOnCreate, prevInputDimVal);
 
                 if (dim == null)
                     return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
-                        "DIMENSION_CREATION_FAILED", "AddDimension2 returned null in drawing context.");
+                        "DIMENSION_CREATION_FAILED", $"Dimension creation ({dimType}) returned null in drawing context.");
 
                 var swDim = dim.GetDimension2(0) as SolidWorks.Interop.sldworks.IDimension;
-                if (swDim != null)
-                    swDim.SystemValue = value.Value;
+                if (swDim != null && value.HasValue && value.Value > 0 && !dim.GetDimension2(0).ReadOnly)
+                {
+                    try { swDim.SystemValue = value.Value; } catch { }
+                }
+
+                // Precision (decimal places)
+                if (decimals >= 0)
+                {
+                    int td = tolDecimals >= 0 ? tolDecimals : decimals;
+                    try { dim.SetPrecision2(decimals, -1, td, -1); } catch { }
+                }
+
+                // Tolerances (linear mm -> m, angular deg/arcmin -> rad)
+                if (swDim != null && tolType != "none" && !string.IsNullOrEmpty(tolType))
+                {
+                    try
+                    {
+                        var tol = swDim.Tolerance as IDimensionTolerance;
+                        if (tol != null)
+                        {
+                            double scaleToSi = 0.001; // mm -> meters
+                            if (tolUnit == "deg" || dimType == "angle") scaleToSi = Math.PI / 180.0;
+                            if (tolUnit == "arcmin") scaleToSi = Math.PI / (180.0 * 60.0);
+                            if (tolUnit == "m" || tolUnit == "rad") scaleToSi = 1.0;
+
+                            double upSi = (tolUpper ?? 0.0) * scaleToSi;
+                            double loSi = (tolLower ?? 0.0) * scaleToSi;
+
+                            if (tolType == "symmetric")
+                            {
+                                tol.Type = (int)swTolType_e.swTolSYMMETRIC;
+                                tol.SetValues(Math.Abs(upSi), Math.Abs(upSi));
+                            }
+                            else if (tolType == "bilateral")
+                            {
+                                tol.Type = (int)swTolType_e.swTolBILAT;
+                                tol.SetValues(loSi, upSi);
+                            }
+                            else if (tolType == "min")
+                            {
+                                tol.Type = (int)swTolType_e.swTolMIN;
+                            }
+                            else if (tolType == "max")
+                            {
+                                tol.Type = (int)swTolType_e.swTolMAX;
+                            }
+                        }
+                    }
+                    catch { }
+                }
+
+                // Prefix / Suffix / Diameter / Callouts / Override text
+                try
+                {
+                    if (!string.IsNullOrEmpty(overrideText))
+                    {
+                        dim.ShowDimensionValue = false;
+                        dim.SetText((int)swDimensionTextParts_e.swDimensionTextPrefix, overrideText);
+                    }
+                    else
+                    {
+                        string effPrefix = prefix;
+                        if (asDiameter && !effPrefix.Contains("<MOD-DIAM>") && !effPrefix.Contains("Ø"))
+                            effPrefix = effPrefix + "<MOD-DIAM>";
+                        if (!string.IsNullOrEmpty(effPrefix))
+                            dim.SetText((int)swDimensionTextParts_e.swDimensionTextPrefix, effPrefix);
+                        if (!string.IsNullOrEmpty(suffix))
+                            dim.SetText((int)swDimensionTextParts_e.swDimensionTextSuffix, suffix);
+                    }
+                    if (!string.IsNullOrEmpty(calloutAbove))
+                        dim.SetText((int)swDimensionTextParts_e.swDimensionTextCalloutAbove, calloutAbove);
+                    if (!string.IsNullOrEmpty(calloutBelow))
+                        dim.SetText((int)swDimensionTextParts_e.swDimensionTextCalloutBelow, calloutBelow);
+                }
+                catch { }
+
+                double actualValSi = swDim != null ? swDim.SystemValue : 0.0;
+                string dimFullName = swDim != null ? swDim.FullName : "";
+                modelDoc.ClearSelection2(true);
+
+                var rg = new Dictionary<string, object>
+                {
+                    ["name"] = dimFullName,
+                    ["value_si"] = Math.Round(actualValSi, 6),
+                    ["value_mm"] = Math.Round(actualValSi * 1000.0, 3),
+                    ["value_deg"] = Math.Round(actualValSi * 180.0 / Math.PI, 3),
+                    ["sheet_p1"] = new[] { Math.Round(px.Value, 5), Math.Round(py.Value, 5) },
+                    ["text_pos"] = new[] { Math.Round(tx, 5), Math.Round(ty, 5) }
+                };
+                if (px2.HasValue && py2.HasValue)
+                    rg["sheet_p2"] = new[] { Math.Round(px2.Value, 5), Math.Round(py2.Value, 5) };
 
                 var response = new ExecutionResponse
                 {
@@ -456,9 +938,10 @@ namespace SolidworksExecution.Services
                         ActiveDocument = modelDoc.GetTitle(),
                         DocumentType = "DRAWING",
                         ActiveSketch = null,
-                        Features = new List<string>(),
-                        Dimensions = new List<string> { $"px={px.Value},py={py.Value},value={value.Value}" }
+                        Features = new List<string> { dimFullName },
+                        Dimensions = new List<string> { $"{dimFullName}={Math.Round(actualValSi * 1000.0, 3)}mm" }
                     },
+                    ResultGeometry = rg,
                     Error = null
                 };
 
@@ -474,6 +957,708 @@ namespace SolidworksExecution.Services
             {
                 return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
                     "UNEXPECTED_ERROR", ex.Message);
+            }
+        }
+
+        // =========================================================================
+        // Tool: add_drawing_annotation (notes, technical requirements, surface finish,
+        //       view_info, delete_dimensions, align_dimensions, fill_title_block)
+        // =========================================================================
+        public ExecutionResponse AddDrawingAnnotation(ToolRequest request)
+        {
+            if (_guard.IsDuplicate(request.OperationId))
+                return _guard.GetDuplicate(request.OperationId);
+
+            if (!_guard.IsStateVersionValid(request.StateVersion))
+                return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                    "INVALID_STATE_VERSION", "Incoming state_version does not match current state.");
+
+            if (!EnsureConnected())
+                return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                    "COM_ATTACH_FAILED", "SolidWorks process not found or COM not registered.");
+
+            try
+            {
+                var p = request.Params as JObject;
+                string kind = (p?.Value<string>("kind") ?? "note").Trim().ToLowerInvariant();
+                string viewName = p?.Value<string>("view_name") ?? "";
+
+                var modelDoc = _solidWorks.IActiveDoc2 as IModelDoc2;
+                if (modelDoc == null)
+                    return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                        "NO_ACTIVE_DOCUMENT", "No active document found in SolidWorks.");
+
+                var drawingDoc = modelDoc as IDrawingDoc;
+                if (drawingDoc == null)
+                    return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                        "NOT_A_DRAWING", "Active document is not a drawing.");
+
+                // 1. Read-only view_info (outlines, positions, scales, sheet dims)
+                if (kind == "view_info")
+                {
+                    var viewsOut = new JArray();
+                    var v = drawingDoc.GetFirstView() as IView;
+                    while (v != null)
+                    {
+                        var outline = v.GetOutline() as double[];
+                        var pos = v.Position as double[];
+                        viewsOut.Add(new JObject
+                        {
+                            ["name"] = v.Name,
+                            ["type"] = v.Type,
+                            ["scale"] = v.ScaleDecimal,
+                            ["pos"] = pos != null && pos.Length >= 2 ? new JArray { Math.Round(pos[0], 5), Math.Round(pos[1], 5) } : null,
+                            ["outline"] = outline != null && outline.Length >= 4
+                                ? new JArray { Math.Round(outline[0], 5), Math.Round(outline[1], 5), Math.Round(outline[2], 5), Math.Round(outline[3], 5) }
+                                : null
+                        });
+                        v = v.GetNextView() as IView;
+                    }
+                    var payload = new Dictionary<string, object> { ["views"] = viewsOut.ToObject<object>() };
+                    return new ExecutionResponse
+                    {
+                        OperationId = request.OperationId,
+                        Status = "COMPLETED",
+                        Verified = true,
+                        StateVersion = _guard.GetCurrentStateVersion(),
+                        CadState = new CadState
+                        {
+                            StateVersion = _guard.GetCurrentStateVersion(),
+                            ActiveDocument = modelDoc.GetTitle(),
+                            DocumentType = "DRAWING",
+                            Features = new List<string> { viewsOut.ToString(Newtonsoft.Json.Formatting.None) },
+                            Dimensions = new List<string>()
+                        },
+                        ResultGeometry = payload,
+                        Error = null
+                    };
+                }
+
+                // 1b. Move/reposition a drawing view (optionally breaking projection alignment!)
+                if (kind == "move_view")
+                {
+                    var mv = FindDrawingViewByName(drawingDoc, viewName);
+                    if (mv == null)
+                        return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                            "VIEW_NOT_FOUND", $"Drawing view '{viewName}' not found.");
+                    bool breakAlign = p?.Value<bool?>("break_alignment") ?? true;
+                    double mx = p?.Value<double?>("x") ?? 0.20;
+                    double my = p?.Value<double?>("y") ?? 0.15;
+                    double? newScale = p?.Value<double?>("scale");
+                    if (breakAlign)
+                    {
+                        try { mv.RemoveAlignment(); } catch { }
+                    }
+                    if (newScale.HasValue && newScale.Value > 0)
+                    {
+                        try
+                        {
+                            var shMv = drawingDoc.GetCurrentSheet() as ISheet;
+                            var shPropsMv = shMv?.GetProperties2() as double[];
+                            double shScaleMv = (shPropsMv != null && shPropsMv.Length >= 4 && shPropsMv[3] > 1e-9)
+                                ? (shPropsMv[2] / shPropsMv[3]) : -1.0;
+                            if (shScaleMv > 0 && Math.Abs(newScale.Value - shScaleMv) < 1e-4)
+                            {
+                                mv.UseParentScale = false;
+                                mv.UseSheetScale = 1;
+                            }
+                            else
+                            {
+                                mv.UseParentScale = false;
+                                mv.UseSheetScale = 0;
+                                mv.ScaleDecimal = newScale.Value;
+                            }
+                        }
+                        catch { }
+                    }
+                    mv.Position = new double[] { mx, my };
+                    modelDoc.ForceRebuild3(false);
+                    modelDoc.GraphicsRedraw2();
+                    var ol = mv.GetOutline() as double[];
+                    var posAfter = mv.Position as double[];
+                    var respMv = new ExecutionResponse
+                    {
+                        OperationId = request.OperationId,
+                        Status = "COMPLETED",
+                        Verified = true,
+                        StateVersion = _guard.GetCurrentStateVersion() + 1,
+                        CadState = new CadState
+                        {
+                            StateVersion = _guard.GetCurrentStateVersion() + 1,
+                            ActiveDocument = modelDoc.GetTitle(),
+                            DocumentType = "DRAWING",
+                            Features = new List<string> { mv.Name },
+                            Dimensions = new List<string>()
+                        },
+                        ResultGeometry = new Dictionary<string, object>
+                        {
+                            ["view"] = mv.Name,
+                            ["pos"] = posAfter != null ? new[] { Math.Round(posAfter[0], 5), Math.Round(posAfter[1], 5) } : null,
+                            ["outline"] = ol != null && ol.Length >= 4
+                                ? new[] { Math.Round(ol[0], 5), Math.Round(ol[1], 5), Math.Round(ol[2], 5), Math.Round(ol[3], 5) }
+                                : null
+                        },
+                        Error = null
+                    };
+                    _guard.RegisterCompleted(request.OperationId, respMv);
+                    return respMv;
+                }
+
+                // 2. Delete all dimensions on a view or entire sheet
+                if (kind == "delete_dimensions")
+                {
+                    int deleted = 0;
+                    var v = drawingDoc.GetFirstView() as IView;
+                    while (v != null)
+                    {
+                        if (string.IsNullOrEmpty(viewName) || string.Equals(v.Name, viewName, StringComparison.OrdinalIgnoreCase))
+                        {
+                            var dims = new List<IAnnotation>();
+                            var dd = v.GetFirstDisplayDimension5() as IDisplayDimension;
+                            while (dd != null)
+                            {
+                                var ann = dd.GetAnnotation() as IAnnotation;
+                                if (ann != null) dims.Add(ann);
+                                dd = dd.GetNext5() as IDisplayDimension;
+                            }
+                            if (dims.Count > 0)
+                            {
+                                modelDoc.ClearSelection2(true);
+                                foreach (var a in dims) { try { a.Select3(true, null); } catch { } }
+                                modelDoc.Extension.DeleteSelection2((int)swDeleteSelectionOptions_e.swDelete_Absorbed);
+                                deleted += dims.Count;
+                            }
+                        }
+                        v = v.GetNextView() as IView;
+                    }
+                    modelDoc.GraphicsRedraw2();
+                    var respDel = new ExecutionResponse
+                    {
+                        OperationId = request.OperationId,
+                        Status = "COMPLETED",
+                        Verified = true,
+                        StateVersion = _guard.GetCurrentStateVersion() + 1,
+                        CadState = new CadState
+                        {
+                            StateVersion = _guard.GetCurrentStateVersion() + 1,
+                            ActiveDocument = modelDoc.GetTitle(),
+                            DocumentType = "DRAWING",
+                            Features = new List<string> { $"deleted_dimensions={deleted}" },
+                            Dimensions = new List<string>()
+                        },
+                        ResultGeometry = new Dictionary<string, object> { ["deleted"] = deleted },
+                        Error = null
+                    };
+                    _guard.RegisterCompleted(request.OperationId, respDel);
+                    return respDel;
+                }
+
+                // 3. Auto-arrange dimensions on a view (or all views)
+                if (kind == "align_dimensions")
+                {
+                    double spacing = p?.Value<double?>("spacing") ?? 0.008;
+                    int aligned = 0;
+                    var v = drawingDoc.GetFirstView() as IView;
+                    while (v != null)
+                    {
+                        if (string.IsNullOrEmpty(viewName) || string.Equals(v.Name, viewName, StringComparison.OrdinalIgnoreCase))
+                        {
+                            modelDoc.ClearSelection2(true);
+                            int cnt = 0;
+                            var dd = v.GetFirstDisplayDimension5() as IDisplayDimension;
+                            while (dd != null)
+                            {
+                                var ann = dd.GetAnnotation() as IAnnotation;
+                                if (ann != null && ann.Select3(true, null)) cnt++;
+                                dd = dd.GetNext5() as IDisplayDimension;
+                            }
+                            if (cnt > 1)
+                            {
+                                modelDoc.Extension.AlignDimensions((int)swAlignDimensionType_e.swAlignDimensionType_AutoArrange, spacing);
+                                aligned += cnt;
+                            }
+                        }
+                        v = v.GetNextView() as IView;
+                    }
+                    modelDoc.ClearSelection2(true);
+                    modelDoc.GraphicsRedraw2();
+                    var respAl = new ExecutionResponse
+                    {
+                        OperationId = request.OperationId,
+                        Status = "COMPLETED",
+                        Verified = true,
+                        StateVersion = _guard.GetCurrentStateVersion() + 1,
+                        CadState = new CadState
+                        {
+                            StateVersion = _guard.GetCurrentStateVersion() + 1,
+                            ActiveDocument = modelDoc.GetTitle(),
+                            DocumentType = "DRAWING",
+                            Features = new List<string> { $"aligned={aligned}" },
+                            Dimensions = new List<string>()
+                        },
+                        ResultGeometry = new Dictionary<string, object> { ["aligned"] = aligned },
+                        Error = null
+                    };
+                    _guard.RegisterCompleted(request.OperationId, respAl);
+                    return respAl;
+                }
+
+                // 4. Fill title block properties on drawing document
+                if (kind == "fill_title_block")
+                {
+                    string propsJson = p?.Value<string>("properties_json") ?? "";
+                    var propsObj = p?["properties"] as JObject;
+                    if (propsObj == null && !string.IsNullOrWhiteSpace(propsJson))
+                        propsObj = JObject.Parse(propsJson);
+                    var cpm = modelDoc.Extension.CustomPropertyManager[""] as ICustomPropertyManager;
+                    int count = 0;
+                    if (cpm != null && propsObj != null)
+                    {
+                        foreach (var prop in propsObj.Properties())
+                        {
+                            cpm.Add3(prop.Name, (int)swCustomInfoType_e.swCustomInfoText, prop.Value?.ToString() ?? "",
+                                (int)swCustomPropertyAddOption_e.swCustomPropertyDeleteAndAdd);
+                            count++;
+                        }
+                    }
+                    modelDoc.ForceRebuild3(false);
+                    var respTb = new ExecutionResponse
+                    {
+                        OperationId = request.OperationId,
+                        Status = "COMPLETED",
+                        Verified = true,
+                        StateVersion = _guard.GetCurrentStateVersion() + 1,
+                        CadState = new CadState
+                        {
+                            StateVersion = _guard.GetCurrentStateVersion() + 1,
+                            ActiveDocument = modelDoc.GetTitle(),
+                            DocumentType = "DRAWING",
+                            Features = new List<string> { $"title_block_props={count}" },
+                            Dimensions = new List<string>()
+                        },
+                        ResultGeometry = new Dictionary<string, object> { ["updated"] = count },
+                        Error = null
+                    };
+                    _guard.RegisterCompleted(request.OperationId, respTb);
+                    return respTb;
+                }
+
+                // 4b. Draw view-locked centerline / construction circle / line at true model scale!
+                if (kind == "sketch_line")
+                {
+                    var sv = FindDrawingViewByName(drawingDoc, viewName);
+                    if (sv == null)
+                        return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                            "VIEW_NOT_FOUND", $"Drawing view '{viewName}' not found for sketch_line.");
+
+                    double? sx1 = p?.Value<double?>("x1");
+                    double? sy1 = p?.Value<double?>("y1");
+                    double? sx2 = p?.Value<double?>("x2");
+                    double? sy2 = p?.Value<double?>("y2");
+                    double[] mp1 = ParseVec3(p?["model_p1"]);
+                    double[] mp2 = ParseVec3(p?["model_p2"]);
+                    if (mp1 != null)
+                    {
+                        double px1, py1;
+                        if (!ProjectModelPointToSheet(sv, mp1, out px1, out py1))
+                            return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                                "TRANSFORM_FAILED", $"Failed to project model_p1 on view '{sv.Name}'.");
+                        sx1 = px1; sy1 = py1;
+                    }
+                    if (mp2 != null)
+                    {
+                        double px2, py2;
+                        if (!ProjectModelPointToSheet(sv, mp2, out px2, out py2))
+                            return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                                "TRANSFORM_FAILED", $"Failed to project model_p2 on view '{sv.Name}'.");
+                        sx2 = px2; sy2 = py2;
+                    }
+                    if (!sx1.HasValue || !sy1.HasValue || !sx2.HasValue || !sy2.HasValue)
+                        return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                            "MISSING_PARAMETER", "sketch_line requires (model_p1, model_p2) or (x1, y1, x2, y2).");
+
+                    drawingDoc.ActivateView(sv.Name);
+                    double vx1, vy1, vx2, vy2;
+                    if (!SheetToViewSketchPoint(sv, sx1.Value, sy1.Value, out vx1, out vy1) ||
+                        !SheetToViewSketchPoint(sv, sx2.Value, sy2.Value, out vx2, out vy2))
+                        return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                            "TRANSFORM_FAILED", $"Failed to map sheet coords into view sketch '{sv.Name}'.");
+
+                    string style = (p?.Value<string>("style") ?? "centerline").Trim().ToLowerInvariant();
+                    var sm = modelDoc.SketchManager;
+                    bool prevAdd = sm.AddToDB;
+                    ISketchSegment seg = null;
+                    try
+                    {
+                        sm.AddToDB = true;
+                        if (style == "line")
+                            seg = sm.CreateLine(vx1, vy1, 0.0, vx2, vy2, 0.0) as ISketchSegment;
+                        else if (style == "circle")
+                        {
+                            seg = sm.CreateCircle(vx1, vy1, 0.0, vx2, vy2, 0.0) as ISketchSegment;
+                            if (seg != null) seg.ConstructionGeometry = true;
+                        }
+                        else
+                            seg = sm.CreateCenterLine(vx1, vy1, 0.0, vx2, vy2, 0.0) as ISketchSegment;
+                    }
+                    finally
+                    {
+                        sm.AddToDB = prevAdd;
+                    }
+                    modelDoc.ClearSelection2(true);
+                    modelDoc.GraphicsRedraw2();
+                    if (seg == null)
+                        return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                            "SKETCH_LINE_FAILED", $"Failed to create '{style}' segment in view '{sv.Name}'.");
+
+                    double lenMm = 0.0;
+                    try { lenMm = Math.Round(seg.GetLength() * 1000.0, 3); } catch { }
+                    var respSk = new ExecutionResponse
+                    {
+                        OperationId = request.OperationId,
+                        Status = "COMPLETED",
+                        Verified = true,
+                        StateVersion = _guard.GetCurrentStateVersion() + 1,
+                        CadState = new CadState
+                        {
+                            StateVersion = _guard.GetCurrentStateVersion() + 1,
+                            ActiveDocument = modelDoc.GetTitle(),
+                            DocumentType = "DRAWING",
+                            ActiveSketch = null,
+                            Features = new List<string> { $"sketch_{style}:{sv.Name}" },
+                            Dimensions = new List<string>()
+                        },
+                        ResultGeometry = new Dictionary<string, object>
+                        {
+                            ["view"] = sv.Name,
+                            ["style"] = style,
+                            ["length_mm"] = lenMm,
+                            ["sheet_p1"] = new[] { Math.Round(sx1.Value, 5), Math.Round(sy1.Value, 5) },
+                            ["sheet_p2"] = new[] { Math.Round(sx2.Value, 5), Math.Round(sy2.Value, 5) },
+                            ["mid_sheet"] = new[] { Math.Round(0.5 * (sx1.Value + sx2.Value), 5), Math.Round(0.5 * (sy1.Value + sy2.Value), 5) }
+                        },
+                        Error = null
+                    };
+                    _guard.RegisterCompleted(request.OperationId, respSk);
+                    return respSk;
+                }
+
+                // 4c. Crop a drawing view tightly around a local region (smooth or ESKD jagged break outline)
+                //     and optionally reposition so the cropped window center lands exactly at (target_cx, target_cy)!
+                if (kind == "crop_view")
+                {
+                    var cv = FindDrawingViewByName(drawingDoc, viewName);
+                    if (cv == null)
+                        return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                            "VIEW_NOT_FOUND", $"Drawing view '{viewName}' not found for crop_view.");
+
+                    double? sx1 = p?.Value<double?>("x1");
+                    double? sy1 = p?.Value<double?>("y1");
+                    double? sx2 = p?.Value<double?>("x2");
+                    double? sy2 = p?.Value<double?>("y2");
+                    double[] mp1 = ParseVec3(p?["model_p1"]);
+                    double[] mp2 = ParseVec3(p?["model_p2"]);
+                    if (mp1 != null)
+                    {
+                        double px1, py1;
+                        if (!ProjectModelPointToSheet(cv, mp1, out px1, out py1))
+                            return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                                "TRANSFORM_FAILED", $"Failed to project model_p1 on view '{cv.Name}'.");
+                        sx1 = px1; sy1 = py1;
+                    }
+                    if (mp2 != null)
+                    {
+                        double px2, py2;
+                        if (!ProjectModelPointToSheet(cv, mp2, out px2, out py2))
+                            return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                                "TRANSFORM_FAILED", $"Failed to project model_p2 on view '{cv.Name}'.");
+                        sx2 = px2; sy2 = py2;
+                    }
+                    if (!sx1.HasValue || !sy1.HasValue || !sx2.HasValue || !sy2.HasValue)
+                        return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                            "MISSING_PARAMETER", "crop_view requires (model_p1, model_p2) or (x1, y1, x2, y2).");
+
+                    double rx0 = Math.Min(sx1.Value, sx2.Value);
+                    double ry0 = Math.Min(sy1.Value, sy2.Value);
+                    double rx1 = Math.Max(sx1.Value, sx2.Value);
+                    double ry1 = Math.Max(sy1.Value, sy2.Value);
+
+                    drawingDoc.ActivateView(cv.Name);
+                    double vx0, vy0, vx1, vy1;
+                    if (!SheetToViewSketchPoint(cv, rx0, ry0, out vx0, out vy0) ||
+                        !SheetToViewSketchPoint(cv, rx1, ry1, out vx1, out vy1))
+                        return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                            "TRANSFORM_FAILED", $"Failed to map crop box into view sketch '{cv.Name}'.");
+
+                    bool jagged = p?.Value<bool?>("jagged") ?? true;
+                    bool noOutline = p?.Value<bool?>("no_outline") ?? false;
+                    int intensity = p?.Value<int?>("intensity") ?? 2;
+                    if (intensity < 1) intensity = 1;
+                    if (intensity > 5) intensity = 5;
+
+                    var sm = modelDoc.SketchManager;
+                    bool prevAdd = sm.AddToDB;
+                    object[] rectSegs = null;
+                    try
+                    {
+                        sm.AddToDB = true;
+                        rectSegs = sm.CreateCornerRectangle(vx0, vy0, 0.0, vx1, vy1, 0.0) as object[];
+                    }
+                    finally
+                    {
+                        sm.AddToDB = prevAdd;
+                    }
+                    if (rectSegs == null || rectSegs.Length == 0)
+                        return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                            "CROP_FAILED", $"Failed to draw crop rectangle in view '{cv.Name}'.");
+
+                    modelDoc.ClearSelection2(true);
+                    foreach (var rs in rectSegs)
+                    {
+                        var seg = rs as ISketchSegment;
+                        if (seg != null) seg.Select4(true, null);
+                    }
+                    int cropRc = cv.Crop2(jagged, noOutline, intensity);
+                    modelDoc.ClearSelection2(true);
+                    modelDoc.ForceRebuild3(false);
+
+                    if (!cv.IsCropped())
+                        return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                            "CROP_FAILED", $"IView.Crop2 returned {cropRc} and view '{cv.Name}' is not cropped.");
+
+                    // Optional exact positioning so the cropped box center lands cleanly at (target_cx, target_cy)
+                    double? targetCx = p?.Value<double?>("target_cx");
+                    double? targetCy = p?.Value<double?>("target_cy");
+                    double dx = 0.0, dy = 0.0;
+                    if (targetCx.HasValue && targetCy.HasValue)
+                    {
+                        double curCx = 0.5 * (rx0 + rx1);
+                        double curCy = 0.5 * (ry0 + ry1);
+                        dx = targetCx.Value - curCx;
+                        dy = targetCy.Value - curCy;
+                        try { cv.RemoveAlignment(); } catch { }
+                        var curPos = cv.Position as double[];
+                        if (curPos != null && curPos.Length >= 2)
+                        {
+                            cv.Position = new double[] { curPos[0] + dx, curPos[1] + dy };
+                            modelDoc.ForceRebuild3(false);
+                        }
+                    }
+                    modelDoc.GraphicsRedraw2();
+                    var posAfter = cv.Position as double[];
+                    var respCr = new ExecutionResponse
+                    {
+                        OperationId = request.OperationId,
+                        Status = "COMPLETED",
+                        Verified = true,
+                        StateVersion = _guard.GetCurrentStateVersion() + 1,
+                        CadState = new CadState
+                        {
+                            StateVersion = _guard.GetCurrentStateVersion() + 1,
+                            ActiveDocument = modelDoc.GetTitle(),
+                            DocumentType = "DRAWING",
+                            ActiveSketch = null,
+                            Features = new List<string> { $"crop_view:{cv.Name}" },
+                            Dimensions = new List<string>()
+                        },
+                        ResultGeometry = new Dictionary<string, object>
+                        {
+                            ["view"] = cv.Name,
+                            ["cropped"] = cv.IsCropped(),
+                            ["crop_rc"] = cropRc,
+                            ["pos"] = posAfter != null ? new[] { Math.Round(posAfter[0], 5), Math.Round(posAfter[1], 5) } : null,
+                            ["crop_sheet_box"] = new[]
+                            {
+                                Math.Round(rx0 + dx, 5), Math.Round(ry0 + dy, 5),
+                                Math.Round(rx1 + dx, 5), Math.Round(ry1 + dy, 5)
+                            }
+                        },
+                        Error = null
+                    };
+                    _guard.RegisterCompleted(request.OperationId, respCr);
+                    return respCr;
+                }
+
+                // Optional view activation & leader point projection
+                IView targetView = FindDrawingViewByName(drawingDoc, viewName);
+                double x = p?.Value<double?>("x") ?? 0.20;
+                double y = p?.Value<double?>("y") ?? 0.15;
+                double? lx = p?.Value<double?>("leader_x");
+                double? ly = p?.Value<double?>("leader_y");
+                double[] mLeader = ParseVec3(p?["model_leader_pt"]);
+                if (mLeader != null && targetView != null)
+                {
+                    double sxL, syL;
+                    if (ProjectModelPointToSheet(targetView, mLeader, out sxL, out syL))
+                    {
+                        lx = sxL; ly = syL;
+                    }
+                }
+
+                // 5. Surface finish symbol (Ra 3,2 / Ra 6,3 — native GOST 2.309 support!)
+                if (kind == "surface_finish")
+                {
+                    string roughness = p?.Value<string>("roughness") ?? "Ra 3,2";
+                    bool machReq = p?.Value<bool?>("machining_required") ?? true;
+                    bool gostDefault = p?.Value<bool?>("gost_default") ?? false;
+                    int symType = machReq ? (int)swSFSymType_e.swSFMachining_Req : (int)swSFSymType_e.swSFBasic;
+                    int leaderType = (lx.HasValue && ly.HasValue) ? 1 : 0; // 1=Bent/Auto, 0=None
+                    modelDoc.ClearSelection2(true);
+                    if (lx.HasValue && ly.HasValue)
+                    {
+                        if (targetView != null) drawingDoc.ActivateView(targetView.Name);
+                        SelectDrawingEntityNear(modelDoc, lx.Value, ly.Value, false);
+                    }
+                    else
+                    {
+                        var sh = drawingDoc.GetCurrentSheet() as ISheet;
+                        if (sh != null) drawingDoc.ActivateSheet(sh.GetName());
+                    }
+                    // In GOST/ISO 1302:2002 standard, top roughness text sits in ProdMethod/OtherVals AND MaxRoughness;
+                    // setting GOSTNotation + SetText(0/1) guarantees visible "Ra 3,2" / "Ra 6,3"!
+                    var sf = modelDoc.Extension.InsertSurfaceFinishSymbol3(
+                        symType, leaderType, x, y, 0.0,
+                        0, 0, "", "", roughness, "", roughness, "", "") as ISFSymbol;
+                    modelDoc.ClearSelection2(true);
+                    if (sf == null)
+                        return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                            "ANNOTATION_FAILED", "InsertSurfaceFinishSymbol3 returned null.");
+                    var sfTexts = new List<string>();
+                    try
+                    {
+                        sf.GOSTNotation = true;
+                        if (gostDefault) sf.GOSTDefaultSymbol = true;
+                        // ISFSymbol.SetText(WhichOne, Text) uses 1-based indices in SolidWorks; slot 2 is the GOST shelf roughness!
+                        for (int ti = 1; ti <= 7; ti++)
+                            sf.SetText(ti, ti == 2 ? roughness : "");
+                        var ann = sf.GetAnnotation() as IAnnotation;
+                        if (ann != null) ann.SetPosition2(x, y, 0.0);
+                        modelDoc.ForceRebuild3(false);
+                        int tc = sf.GetTextCount();
+                        for (int ti = 0; ti < tc; ti++) sfTexts.Add(sf.GetTextAtIndex(ti) ?? "");
+                    }
+                    catch { }
+                    modelDoc.GraphicsRedraw2();
+                    var respSf = new ExecutionResponse
+                    {
+                        OperationId = request.OperationId,
+                        Status = "COMPLETED",
+                        Verified = true,
+                        StateVersion = _guard.GetCurrentStateVersion() + 1,
+                        CadState = new CadState
+                        {
+                            StateVersion = _guard.GetCurrentStateVersion() + 1,
+                            ActiveDocument = modelDoc.GetTitle(),
+                            DocumentType = "DRAWING",
+                            Features = new List<string> { $"surface_finish:{roughness}" },
+                            Dimensions = new List<string>()
+                        },
+                        ResultGeometry = new Dictionary<string, object>
+                        {
+                            ["roughness"] = roughness,
+                            ["gost_default"] = gostDefault,
+                            ["texts"] = sfTexts,
+                            ["pos"] = new[] { x, y }
+                        },
+                        Error = null
+                    };
+                    _guard.RegisterCompleted(request.OperationId, respSf);
+                    return respSf;
+                }
+
+                // 6. Text Note / Technical Requirements / Leader Callout
+                if (kind == "note")
+                {
+                    string text = p?.Value<string>("text") ?? "";
+                    if (string.IsNullOrEmpty(text))
+                        return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                            "MISSING_PARAMETER", "text is required for kind='note'.");
+                    double fontHeightMm = p?.Value<double?>("font_height_mm") ?? 3.5;
+                    int justification = p?.Value<int?>("justification") ?? 0; // 0=Left, 1=Center, 2=Right
+                    double angleDeg = p?.Value<double?>("angle_deg") ?? 0.0;
+
+                    modelDoc.ClearSelection2(true);
+                    bool attachedToEntity = false;
+                    if (lx.HasValue && ly.HasValue)
+                    {
+                        if (targetView != null) drawingDoc.ActivateView(targetView.Name);
+                        attachedToEntity = SelectDrawingEntityNear(modelDoc, lx.Value, ly.Value, false);
+                    }
+                    else
+                    {
+                        // Activate sheet so free notes stay anchored to sheet coordinates
+                        var sh = drawingDoc.GetCurrentSheet() as ISheet;
+                        if (sh != null) drawingDoc.ActivateSheet(sh.GetName());
+                    }
+
+                    var note = modelDoc.InsertNote(text) as INote;
+                    if (note == null)
+                        return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                            "ANNOTATION_FAILED", "InsertNote returned null.");
+
+                    try
+                    {
+                        note.SetHeight(fontHeightMm / 1000.0);
+                        note.SetTextJustification(justification);
+                        if (Math.Abs(angleDeg) > 1e-4)
+                            note.Angle = angleDeg * Math.PI / 180.0;
+                        var ann = note.GetAnnotation() as IAnnotation;
+                        if (ann != null)
+                        {
+                            ann.SetPosition2(x, y, 0.0);
+                            if (lx.HasValue && ly.HasValue)
+                            {
+                                ann.SetLeader3(1 /* Bent */, 0 /* Auto */, true, false, false, false);
+                                if (!attachedToEntity)
+                                    ann.SetLeaderAttachmentPointAtIndex(0, lx.Value, ly.Value, 0.0);
+                            }
+                            else
+                            {
+                                ann.SetLeader3(0 /* None */, 0, false, false, false, false);
+                            }
+                        }
+                    }
+                    catch { }
+
+                    modelDoc.ClearSelection2(true);
+                    modelDoc.GraphicsRedraw2();
+
+                    var respNote = new ExecutionResponse
+                    {
+                        OperationId = request.OperationId,
+                        Status = "COMPLETED",
+                        Verified = true,
+                        StateVersion = _guard.GetCurrentStateVersion() + 1,
+                        CadState = new CadState
+                        {
+                            StateVersion = _guard.GetCurrentStateVersion() + 1,
+                            ActiveDocument = modelDoc.GetTitle(),
+                            DocumentType = "DRAWING",
+                            Features = new List<string> { "Note" },
+                            Dimensions = new List<string>()
+                        },
+                        ResultGeometry = new Dictionary<string, object>
+                        {
+                            ["kind"] = "note",
+                            ["pos"] = new[] { x, y },
+                            ["has_leader"] = lx.HasValue && ly.HasValue
+                        },
+                        Error = null
+                    };
+                    _guard.RegisterCompleted(request.OperationId, respNote);
+                    return respNote;
+                }
+
+                return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                    "INVALID_PARAMETER", $"Unsupported kind '{kind}'. Use: note, surface_finish, view_info, delete_dimensions, align_dimensions, fill_title_block.");
+            }
+            catch (COMException ex)
+            {
+                return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(), "COM_ERROR", ex.Message);
+            }
+            catch (Exception ex)
+            {
+                return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(), "ANNOTATION_ERROR", ex.Message);
             }
         }
 
@@ -2476,7 +3661,27 @@ namespace SolidworksExecution.Services
                         "CreateSectionView returned null — the selected edge could not define a valid section, or the drawing state is corrupted (restart/rebuild the server and retry on a clean state).");
 
                 if (scale != null && scale.Value > 0)
-                    try { view.ScaleDecimal = scale.Value; } catch { }
+                {
+                    try
+                    {
+                        var shSec = drawingDoc.GetCurrentSheet() as ISheet;
+                        var shPropsSec = shSec?.GetProperties2() as double[];
+                        double shScaleSec = (shPropsSec != null && shPropsSec.Length >= 4 && shPropsSec[3] > 1e-9)
+                            ? (shPropsSec[2] / shPropsSec[3]) : -1.0;
+                        if (shScaleSec > 0 && Math.Abs(scale.Value - shScaleSec) < 1e-4)
+                        {
+                            view.UseParentScale = false;
+                            view.UseSheetScale = 1;
+                        }
+                        else
+                        {
+                            view.UseParentScale = false;
+                            view.UseSheetScale = 0;
+                            view.ScaleDecimal = scale.Value;
+                        }
+                    }
+                    catch { }
+                }
 
                 modelDoc.GraphicsRedraw2();
 

@@ -661,11 +661,27 @@ def add_edge_feature(
 # Tool: create_drawing
 # ---------------------------------------------------------------------------
 @mcp.tool(structured_output=False)
-def create_drawing(model_path: str = "") -> str:
-    """Open a new SolidWorks drawing document (A3 sheet, 1:1 scale).
-    model_path: optional path to the part/assembly to reference. If omitted, an empty drawing is created.
-    Note: add_drawing_view requires the referenced part to be saved to disk."""
-    return _call("create_drawing", {"model_path": model_path})
+def create_drawing(
+    model_path: str = "",
+    paper_size: Literal["A3", "A4", "A4_portrait", "A4_landscape", "A3_portrait", "A2", "A1", "A0"] = "A3",
+    standard: Literal["gost", "iso", "ansi", "none"] = "gost",
+    scale: Annotated[float, Field(gt=0, description="Sheet scale (e.g. 2.0 for 2:1, 1.0 for 1:1)")] = 1.0,
+    first_angle: bool = True,
+) -> str:
+    """Open a new SolidWorks drawing document with automatic GOST/ISO sheet format (frame + title block).
+    paper_size: 'A3' (420x297mm default), 'A4', 'A4_portrait', 'A4_landscape', 'A3_portrait', 'A2', 'A1', 'A0'.
+    standard: 'gost' (default — loads GOST template & ESKD sheet format), 'iso', 'ansi', or 'none'.
+    scale: default sheet scale (e.g. 2.0 for 2:1). first_angle: True for ESKD/ISO 1st-angle projection."""
+    return _call(
+        "create_drawing",
+        {
+            "model_path": model_path,
+            "paper_size": paper_size,
+            "standard": standard,
+            "scale": scale,
+            "first_angle": first_angle,
+        },
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -741,21 +757,180 @@ def add_flat_pattern_view(
 # ---------------------------------------------------------------------------
 @mcp.tool(structured_output=False)
 def add_drawing_dimension(
-    px: float,
-    py: float,
-    value: Annotated[float, Field(gt=0, description="Dimension value in METERS")],
+    px: float = 0.0,
+    py: float = 0.0,
+    value: float = -1.0,
     label_offset_x: float = 0.0,
     label_offset_y: float = -0.015,
+    px2: Optional[float] = None,
+    py2: Optional[float] = None,
+    view_name: str = "",
+    model_p1: str = "",
+    model_p2: str = "",
+    text_x: Optional[float] = None,
+    text_y: Optional[float] = None,
+    dim_type: Literal["smart", "horizontal", "vertical", "diameter", "radius", "angle"] = "smart",
+    prefix: str = "",
+    suffix: str = "",
+    callout_above: str = "",
+    callout_below: str = "",
+    override_text: str = "",
+    tol_type: Literal["none", "symmetric", "bilateral", "min", "max"] = "none",
+    tol_upper: float = 0.0,
+    tol_lower: float = 0.0,
+    tol_unit: Literal["mm", "deg", "arcmin", "m", "rad"] = "mm",
+    decimals: int = -1,
+    tol_decimals: int = -1,
+    as_diameter: bool = False,
+    prefer_vertex1: bool = False,
+    prefer_vertex2: bool = False,
+    prefer_sketch1: bool = False,
+    prefer_sketch2: bool = False,
 ) -> str:
-    """Add a smart dimension to a drawing view segment nearest to point (px, py).
-    Works the same way as add_dimension but operates in a drawing document context.
-    px/py should be on or very near the target segment in drawing sheet coordinates (meters).
-    Requires an active drawing document."""
-    return _call(
-        "add_drawing_dimension",
-        {"px": px, "py": py, "value": value, "label_offset_x": label_offset_x,
-            "label_offset_y": label_offset_y},
-    )
+    """Add a precision 1-entity or 2-entity dimension to a drawing view with GOST/ISO tolerances and callouts.
+
+    Select edges either by sheet coords (px, py [, px2, py2]) OR by exact 3D model coords
+    (view_name + model_p1='[x,y,z]' [, model_p2='[x,y,z]'], auto-projected via IView.ModelToViewTransform).
+    Supports dim_type (smart/horizontal/vertical/diameter/radius/angle), exact placement (text_x, text_y),
+    tolerances (symmetric/bilateral/min/max in mm/deg/arcmin), decimals, as_diameter, prefix/suffix/callouts,
+    and prefer_vertex1/2 or prefer_sketch1/2 for deterministic centerline/vertex picks."""
+    payload: dict = {
+        "px": px,
+        "py": py,
+        "label_offset_x": label_offset_x,
+        "label_offset_y": label_offset_y,
+        "dim_type": dim_type,
+        "tol_type": tol_type,
+        "tol_unit": tol_unit,
+        "decimals": decimals,
+        "tol_decimals": tol_decimals,
+        "as_diameter": as_diameter,
+        "prefer_vertex1": prefer_vertex1,
+        "prefer_vertex2": prefer_vertex2,
+        "prefer_sketch1": prefer_sketch1,
+        "prefer_sketch2": prefer_sketch2,
+    }
+    if value > 0:
+        payload["value"] = value
+    if px2 is not None and py2 is not None:
+        payload["px2"] = px2
+        payload["py2"] = py2
+    if view_name:
+        payload["view_name"] = view_name
+    if model_p1:
+        payload["model_p1"] = model_p1
+    if model_p2:
+        payload["model_p2"] = model_p2
+    if text_x is not None and text_y is not None:
+        payload["text_x"] = text_x
+        payload["text_y"] = text_y
+    if prefix:
+        payload["prefix"] = prefix
+    if suffix:
+        payload["suffix"] = suffix
+    if callout_above:
+        payload["callout_above"] = callout_above
+    if callout_below:
+        payload["callout_below"] = callout_below
+    if override_text:
+        payload["override_text"] = override_text
+    if tol_type != "none":
+        payload["tol_upper"] = tol_upper
+        payload["tol_lower"] = tol_lower
+    return _call("add_drawing_dimension", payload)
+
+
+# ---------------------------------------------------------------------------
+# Tool: add_drawing_annotation
+# ---------------------------------------------------------------------------
+@mcp.tool(structured_output=False)
+def add_drawing_annotation(
+    kind: Literal["note", "surface_finish", "view_info", "move_view", "sketch_line", "crop_view", "delete_dimensions", "align_dimensions", "fill_title_block"] = "note",
+    text: str = "",
+    x: float = 0.20,
+    y: float = 0.15,
+    font_height_mm: float = 3.5,
+    justification: int = 0,
+    angle_deg: float = 0.0,
+    view_name: str = "",
+    leader_x: Optional[float] = None,
+    leader_y: Optional[float] = None,
+    model_leader_pt: str = "",
+    roughness: str = "Ra 3,2",
+    machining_required: bool = True,
+    gost_default: bool = False,
+    spacing: float = 0.008,
+    properties_json: str = "",
+    break_alignment: bool = True,
+    scale: Optional[float] = None,
+    model_p1: str = "",
+    model_p2: str = "",
+    x1: Optional[float] = None,
+    y1: Optional[float] = None,
+    x2: Optional[float] = None,
+    y2: Optional[float] = None,
+    style: Literal["centerline", "line", "circle"] = "centerline",
+    jagged: bool = True,
+    no_outline: bool = False,
+    intensity: int = 2,
+    target_cx: Optional[float] = None,
+    target_cy: Optional[float] = None,
+) -> str:
+    """Add GOST/ESKD drawing annotations or manage drawing layout, centerlines, crops, and dimensions.
+
+    kind='note': text note, technical requirements, thread table, or leader callout (with leader_x/y or model_leader_pt).
+    kind='surface_finish': native GOST surface roughness symbol (e.g. Ra 3,2 / Ra 6,3).
+    kind='view_info': read-only outlines, positions, and scales of every view on the sheet.
+    kind='move_view': move view_name to (x, y) meters (optionally breaking projection alignment and updating scale).
+    kind='sketch_line': draw a view-locked centerline, line, or construction circle at true model scale from (model_p1, model_p2) or (x1, y1, x2, y2).
+    kind='crop_view': crop view_name tightly to (model_p1..model_p2) or (x1,y1..x2,y2) with optional ESKD jagged break outline and exact (target_cx, target_cy) placement.
+    kind='delete_dimensions': remove all dimensions on view_name (or entire sheet) before clean manual dimensioning.
+    kind='align_dimensions': auto-arrange overlapping dimensions on view_name (or entire sheet).
+    kind='fill_title_block': set drawing custom properties (properties_json) linked to GOST title block."""
+    payload: dict = {
+        "kind": kind,
+        "x": x,
+        "y": y,
+        "font_height_mm": font_height_mm,
+        "justification": justification,
+        "angle_deg": angle_deg,
+        "roughness": roughness,
+        "machining_required": machining_required,
+        "gost_default": gost_default,
+        "spacing": spacing,
+        "break_alignment": break_alignment,
+        "style": style,
+        "jagged": jagged,
+        "no_outline": no_outline,
+        "intensity": intensity,
+    }
+    if scale is not None and scale > 0:
+        payload["scale"] = scale
+    if text:
+        payload["text"] = text
+    if view_name:
+        payload["view_name"] = view_name
+    if leader_x is not None and leader_y is not None:
+        payload["leader_x"] = leader_x
+        payload["leader_y"] = leader_y
+    if model_leader_pt:
+        payload["model_leader_pt"] = model_leader_pt
+    if properties_json:
+        payload["properties_json"] = properties_json
+    if model_p1:
+        payload["model_p1"] = model_p1
+    if model_p2:
+        payload["model_p2"] = model_p2
+    if x1 is not None and y1 is not None:
+        payload["x1"] = x1
+        payload["y1"] = y1
+    if x2 is not None and y2 is not None:
+        payload["x2"] = x2
+        payload["y2"] = y2
+    if target_cx is not None and target_cy is not None:
+        payload["target_cx"] = target_cx
+        payload["target_cy"] = target_cy
+    return _call("add_drawing_annotation", payload)
 
 
 # ---------------------------------------------------------------------------

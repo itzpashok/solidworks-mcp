@@ -439,9 +439,30 @@ namespace SolidworksExecution.Services
 
                     if (zoomFit)
                     {
-                        modelDoc.ViewZoomtofit2();
-                        if (activeMv != null && Math.Abs(zoomPadding - 1.0) > 1e-4)
-                            activeMv.ZoomByFactor(zoomPadding);
+                        bool zoomedSheet = false;
+                        var drwForZoom = modelDoc as IDrawingDoc;
+                        if (drwForZoom != null)
+                        {
+                            try
+                            {
+                                var shZoom = drwForZoom.GetCurrentSheet() as ISheet;
+                                var shProps = shZoom?.GetProperties2() as double[];
+                                if (shProps != null && shProps.Length >= 7 && shProps[5] > 0.05 && shProps[6] > 0.05)
+                                {
+                                    double sw = shProps[5], sh = shProps[6];
+                                    double margin = Math.Max(0.004, (1.0 - Math.Min(zoomPadding, 0.99)) * 0.04);
+                                    modelDoc.ViewZoomTo2(-margin, -margin, 0.0, sw + margin, sh + margin, 0.0);
+                                    zoomedSheet = true;
+                                }
+                            }
+                            catch { }
+                        }
+                        if (!zoomedSheet)
+                        {
+                            modelDoc.ViewZoomtofit2();
+                            if (activeMv != null && Math.Abs(zoomPadding - 1.0) > 1e-4)
+                                activeMv.ZoomByFactor(zoomPadding);
+                        }
                     }
 
                     modelDoc.ClearSelection2(true);
@@ -462,27 +483,43 @@ namespace SolidworksExecution.Services
                     }
 
                     bool wantPng = filePath.EndsWith(".png", StringComparison.OrdinalIgnoreCase);
-                    string bmpPath = wantPng
-                        ? Path.Combine(Path.GetTempPath(), $"sw_tmp_{Guid.NewGuid():N}.bmp")
-                        : filePath;
-
-                    bool saved = modelDoc.SaveBMP(bmpPath, width, height);
-                    if (!saved || !File.Exists(bmpPath))
-                        return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
-                            "SCREENSHOT_FAILED", $"SaveBMP failed for '{bmpPath}'. Ensure the SolidWorks window is visible and not minimized.");
-
-                    if (wantPng)
+                    bool saved = false;
+                    // For drawings, SaveAs3(".png") exports the full centered sheet without SaveBMP's aspect-ratio right-clipping!
+                    if (wantPng && (modelDoc is IDrawingDoc))
                     {
                         try
                         {
-                            using (var bmp = new Bitmap(bmpPath))
-                            {
-                                bmp.Save(filePath, ImageFormat.Png);
-                            }
+                            int saErr = 0, saWarn = 0;
+                            saved = modelDoc.Extension.SaveAs3(filePath, 0,
+                                (int)swSaveAsOptions_e.swSaveAsOptions_Silent, null, null, ref saErr, ref saWarn)
+                                && File.Exists(filePath);
                         }
-                        finally
+                        catch { saved = false; }
+                    }
+                    if (!saved)
+                    {
+                        string bmpPath = wantPng
+                            ? Path.Combine(Path.GetTempPath(), $"sw_tmp_{Guid.NewGuid():N}.bmp")
+                            : filePath;
+
+                        saved = modelDoc.SaveBMP(bmpPath, width, height);
+                        if (!saved || !File.Exists(bmpPath))
+                            return BuildFailed(request.OperationId, _guard.GetCurrentStateVersion(),
+                                "SCREENSHOT_FAILED", $"SaveBMP failed for '{bmpPath}'. Ensure the SolidWorks window is visible and not minimized.");
+
+                        if (wantPng)
                         {
-                            try { File.Delete(bmpPath); } catch { }
+                            try
+                            {
+                                using (var bmp = new Bitmap(bmpPath))
+                                {
+                                    bmp.Save(filePath, ImageFormat.Png);
+                                }
+                            }
+                            finally
+                            {
+                                try { File.Delete(bmpPath); } catch { }
+                            }
                         }
                     }
                 }

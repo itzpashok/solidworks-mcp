@@ -189,6 +189,7 @@ namespace SolidworksExecution.Controllers
                 case "add_drawing_view":       return _service.AddDrawingView(request);
                 case "add_flat_pattern_view":  return _service.AddFlatPatternView(request);
                 case "add_drawing_dimension":  return _service.AddDrawingDimension(request);
+                case "add_drawing_annotation": return _service.AddDrawingAnnotation(request);
                 case "auto_dimension_drawing": return _service.AutoDimensionDrawing(request);
                 case "auto_center_marks":      return _service.AutoCenterMarks(request);
                 case "add_hole_callout":       return _service.AddHoleCallout(request);

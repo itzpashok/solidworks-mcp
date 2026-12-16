@@ -183,12 +183,16 @@
     "output": "→ see execution-response.json"
   },
   "create_drawing": {
-    "description": "Opens a new SolidWorks drawing document (A3 sheet, 1:1 scale). model_path is optional — an empty drawing is created if omitted. add_drawing_view requires the referenced part to be saved to disk.",
+    "description": "Opens a new SolidWorks drawing document with automatic GOST/ISO sheet format (frame + title block), paper size (A3/A4/A2/A1/A0), scale, and 1st-angle ESKD projection.",
     "input": {
       "operation_id": "string (required, unique idempotency key)",
       "state_version": "integer (required, must match current execution state)",
       "params": {
-        "model_path": "string (optional — full path to the part/assembly to reference; empty drawing created if omitted)"
+        "model_path": "string (optional — full path to the part/assembly to reference; empty drawing created if omitted)",
+        "paper_size": "string (optional, default 'A3': 'A3'|'A4'|'A4_portrait'|'A4_landscape'|'A3_portrait'|'A2'|'A1'|'A0')",
+        "standard": "string (optional, default 'gost': 'gost'|'iso'|'ansi'|'none')",
+        "scale": "number (optional, default 1.0 — default sheet scale, e.g. 2.0 for 2:1)",
+        "first_angle": "boolean (optional, default true — 1st-angle ESKD/ISO projection)"
       }
     },
     "output": "→ see execution-response.json"
@@ -227,16 +231,80 @@
     "output": "→ see execution-response.json"
   },
   "add_drawing_dimension": {
-    "description": "Applies a smart dimension to a drawing view segment nearest to point (px, py). Same coordinate selection approach as add_dimension but operates in a drawing document. Requires active drawing document.",
+    "description": "Applies a precision 1-entity or 2-entity dimension to a drawing view with GOST/ISO tolerances, decimals, diameter symbol, prefix/suffix/callouts, and exact sheet text placement. Supports both sheet coords (px, py [, px2, py2]) and exact 3D model coords (view_name + model_p1 [, model_p2] auto-projected via ModelToViewTransform).",
     "input": {
       "operation_id": "string (required, unique idempotency key)",
       "state_version": "integer (required, must match current execution state)",
       "params": {
-        "px": "number (X coordinate of a point on the target drawing segment, in sheet meters)",
-        "py": "number (Y coordinate of a point on the target drawing segment, in sheet meters)",
-        "value": "number (dimension value in document units)",
+        "px": "number (optional X coordinate of first target edge in sheet meters)",
+        "py": "number (optional Y coordinate of first target edge in sheet meters)",
+        "value": "number (optional > 0 dimension value override in meters; omit/-1 to keep true model value)",
         "label_offset_x": "number (optional, default 0.0)",
-        "label_offset_y": "number (optional, default -0.015)"
+        "label_offset_y": "number (optional, default -0.015)",
+        "px2": "number (optional X coordinate of second target edge in sheet meters)",
+        "py2": "number (optional Y coordinate of second target edge in sheet meters)",
+        "view_name": "string (optional drawing view name to activate and project model_p1/model_p2)",
+        "model_p1": "string (optional JSON '[x,y,z]' 3D model point on first edge, meters)",
+        "model_p2": "string (optional JSON '[x,y,z]' 3D model point on second edge, meters)",
+        "text_x": "number (optional exact sheet X for dimension text in meters)",
+        "text_y": "number (optional exact sheet Y for dimension text in meters)",
+        "dim_type": "string (optional: 'smart'|'horizontal'|'vertical'|'diameter'|'radius'|'angle', default 'smart')",
+        "prefix": "string (optional dimension prefix, e.g. '2 отв. ')",
+        "suffix": "string (optional dimension suffix, e.g. '*')",
+        "callout_above": "string (optional text above dimension)",
+        "callout_below": "string (optional text below dimension, e.g. '2 фаски')",
+        "override_text": "string (optional full display text override, e.g. 'Сп.М 47,92x2-8h')",
+        "tol_type": "string (optional: 'none'|'symmetric'|'bilateral'|'min'|'max', default 'none')",
+        "tol_upper": "number (optional upper/symmetric tolerance in tol_unit)",
+        "tol_lower": "number (optional lower tolerance in tol_unit for bilateral)",
+        "tol_unit": "string (optional: 'mm'|'deg'|'arcmin'|'m'|'rad', default 'mm')",
+        "decimals": "integer (optional 0..4 decimal places, -1 = doc default)",
+        "tol_decimals": "integer (optional 0..4 tolerance decimal places, -1 = same as decimals)",
+        "as_diameter": "boolean (optional, default false — prepend Ø symbol on linear cross-section diameters)",
+        "prefer_vertex1": "boolean (optional, default false — prioritize VERTEX over EDGE when picking first point)",
+        "prefer_vertex2": "boolean (optional, default false — prioritize VERTEX over EDGE when picking second point)",
+        "prefer_sketch1": "boolean (optional, default false — prioritize SKETCHSEGMENT/CENTERLINE when picking first point)",
+        "prefer_sketch2": "boolean (optional, default false — prioritize SKETCHSEGMENT/CENTERLINE when picking second point)"
+      }
+    },
+    "output": "→ see execution-response.json"
+  },
+  "add_drawing_annotation": {
+    "description": "Adds GOST/ESKD drawing annotations (notes, technical requirements, leader callouts, native surface finish symbols), draws view-locked centerlines/construction circles, crops views with ESKD break outlines, or manages layout/dimensions (view_info, move_view, sketch_line, crop_view, delete_dimensions, align_dimensions, fill_title_block).",
+    "input": {
+      "operation_id": "string (required)",
+      "state_version": "integer (required)",
+      "params": {
+        "kind": "string (optional: 'note'|'surface_finish'|'view_info'|'move_view'|'sketch_line'|'crop_view'|'delete_dimensions'|'align_dimensions'|'fill_title_block', default 'note')",
+        "text": "string (optional note content)",
+        "x": "number (optional sheet X position in meters)",
+        "y": "number (optional sheet Y position in meters)",
+        "font_height_mm": "number (optional text height in mm, default 3.5)",
+        "justification": "integer (optional 0=left, 1=center, 2=right)",
+        "angle_deg": "number (optional note rotation in degrees)",
+        "view_name": "string (optional target drawing view name)",
+        "leader_x": "number (optional sheet X of leader attachment point)",
+        "leader_y": "number (optional sheet Y of leader attachment point)",
+        "model_leader_pt": "string (optional JSON '[x,y,z]' 3D model leader attachment point on view_name)",
+        "roughness": "string (optional surface roughness value e.g. 'Ra 3,2', 'Ra 6,3')",
+        "machining_required": "boolean (optional, default true)",
+        "gost_default": "boolean (optional, default false — native GOST default upper-right roughness symbol with parenthesized check mark)",
+        "spacing": "number (optional dimension spacing in meters for align_dimensions, default 0.008)",
+        "properties_json": "string (optional JSON object of title-block custom properties for fill_title_block)",
+        "break_alignment": "boolean (optional, default true — break parent projection alignment for move_view)",
+        "scale": "number (optional > 0 — update view scale during move_view)",
+        "model_p1": "string (optional JSON '[x,y,z]' first 3D model point for sketch_line or crop_view)",
+        "model_p2": "string (optional JSON '[x,y,z]' second 3D model point for sketch_line or crop_view)",
+        "x1": "number (optional sheet X1 in meters for sketch_line or crop_view)",
+        "y1": "number (optional sheet Y1 in meters for sketch_line or crop_view)",
+        "x2": "number (optional sheet X2 in meters for sketch_line or crop_view)",
+        "y2": "number (optional sheet Y2 in meters for sketch_line or crop_view)",
+        "style": "string (optional for sketch_line: 'centerline'|'line'|'circle', default 'centerline')",
+        "jagged": "boolean (optional for crop_view, default true — ESKD jagged break outline)",
+        "no_outline": "boolean (optional for crop_view, default false)",
+        "intensity": "integer (optional 1..5 jagged intensity for crop_view, default 2)",
+        "target_cx": "number (optional sheet X center to place cropped view box)",
+        "target_cy": "number (optional sheet Y center to place cropped view box)"
       }
     },
     "output": "→ see execution-response.json"
